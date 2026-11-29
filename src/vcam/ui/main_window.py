@@ -27,10 +27,12 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressDialog,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -78,6 +80,7 @@ from vcam.ui.dialogs import (
 )
 from vcam.ui.download_dialog import DownloadDialog
 from vcam.ui.editor.editor_window import EditorWindow
+from vcam.ui.sound_check_dialog import SoundCheckDialog
 from vcam.ui.subtitle_dialog import SubtitleDialog
 from vcam.ui.theme import apply_theme
 from vcam.ui.tokens import Palette
@@ -86,8 +89,11 @@ from vcam.ui.widgets.audio_meter import AudioMeter
 from vcam.ui.widgets.guide_frame import GuideFrame
 from vcam.ui.widgets.preview import PreviewSampler, PreviewView
 from vcam.ui.widgets.recent_recordings import (
+    FolderBar,
     RecentRecordings,
     RecordingsLibraryDialog,
+    SelectionBar,
+    remember_recent_dir,
     reveal_in_explorer,
 )
 from vcam.ui.widgets.recording_bar import CountdownOverlay, RecordingBar
@@ -95,6 +101,10 @@ from vcam.ui.widgets.region_overlay import RegionSelector
 from vcam.util.paths import assets_dir, format_bytes, format_duration, logs_dir
 
 log = logging.getLogger(__name__)
+
+
+def _same_dir(a: str | Path, b: str | Path) -> bool:
+    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
 
 
 def _alert_beep() -> None:
@@ -136,12 +146,17 @@ class MainWindow(QMainWindow):
         self.controller = RecordingController(settings, self)
         self._themed: list[tuple[object, str, str]] = []  # (위젯/액션, 아이콘 이름, 색 토큰)
         self._last_result: RecordingResult | None = None
-        self._silence_alerted = False  # 이번 무음 구간에 대해 경고음을 이미 냈는지
+        self._silence_alerted = False  # 이번 무음 구간에 대해 녹화 바를 이미 펼쳤는지
         self._missing_alerted = False  # 소리 장치가 끊긴 데 대해 경고음을 이미 냈는지
+        self._idle_alerted = False  # 자동 종료 카운트다운을 보여 주려고 녹화 바를 이미 펼쳤는지
+        self._sound_check_open = False
         self.editor: EditorWindow | None = None
         self.subtitle_dialog: SubtitleDialog | None = None
         self.download_dialog: DownloadDialog | None = None
         self.library_dialog: RecordingsLibraryDialog | None = None
+        # 녹화 목록이 보여 주는 폴더. '위치 기억'을 켜 둔 폴더가 있으면 그 폴더, 아니면 작업 폴더
+        remembered = Path(self.settings.library_dir) if self.settings.library_remember and self.settings.library_dir else None
+        self.library_dir = remembered if remembered is not None and remembered.is_dir() else Path(self.settings.output_dir)
         self._deferred_update: tuple[object, bool] | None = None  # 녹화 중에 찾은 새 버전 — 녹화가 끝나면 묻는다
         self._subtitle_cache = EngineCache()  # Whisper 모델은 앱이 켜져 있는 동안 한 번만 불러온다
         self._screens_dirty = False
@@ -181,6 +196,7 @@ class MainWindow(QMainWindow):
         c.recording_saved.connect(self._on_saved)
         c.error_raised.connect(self._on_error)
         c.notice.connect(lambda text: self.statusBar().showMessage(text, 5000))
+        c.audio_device_switched.connect(self._on_audio_device_switched)
 
         self.hotkeys = HotkeyManager(self)
         self.hotkeys.activated.connect(self._on_hotkey)
@@ -201,7 +217,8 @@ class MainWindow(QMainWindow):
         self._reload_monitors()
         self._restore_source()
         self._on_state(self.controller.state)
-        self.recent.refresh(Path(self.settings.output_dir), find_ffmpeg(self.settings.ffmpeg_path))
+        self._update_folder_bar()
+        self.recent.refresh(self.library_dir, find_ffmpeg(self.settings.ffmpeg_path))
         self._detect_encoder()
         QGuiApplication.instance().screenAdded.connect(lambda _s: self._on_screens_changed())
         QGuiApplication.instance().screenRemoved.connect(lambda _s: self._on_screens_changed())
@@ -240,7 +257,7 @@ class MainWindow(QMainWindow):
         self._action(m_file, "종료", self.close, "exit", "Alt+F4")
 
         m_rec = mb.addMenu("녹화(&R)")
-        self.act_start = self._action(m_rec, "녹화 시작", self.controller.toggle_start_stop, "record", "F9")
+        self.act_start = self._action(m_rec, "녹화 시작", self._toggle_start_stop, "record", "F9")
         self.act_pause = self._action(m_rec, "일시정지", self.controller.toggle_pause, "pause", "F10")
         m_rec.addSeparator()
         self.monitor_menu = m_rec.addMenu("전체 화면 녹화")
@@ -248,9 +265,10 @@ class MainWindow(QMainWindow):
         self.act_region = self._action(m_rec, "녹화 영역 지정…", self.select_region, "region")
 
         m_view = mb.addMenu("보기(&V)")
-        self.act_guide = self._action(m_view, "가이드 프레임 표시", self._toggle_guide, "guide")
+        self.act_guide = self._action(m_view, "녹화 영역 테두리 표시", self._toggle_guide, "guide", "Ctrl+G")
         self.act_guide.setCheckable(True)
         self.act_guide.setChecked(self.settings.show_guide_frame)
+        self.act_guide.setShortcut("Ctrl+G")
         m_theme = m_view.addMenu("테마")
         self._themed_icon(m_theme, "theme")
         group = QActionGroup(self)
@@ -365,9 +383,22 @@ class MainWindow(QMainWindow):
         self.region_label = QLabel()
         self.region_label.setProperty("role", "value")
         self.reselect_btn = self._tool("region", "영역 다시 지정", self.select_region, size=18)
+        # 바탕화면 위 녹화 영역 테두리 보이기/숨기기 (보기 메뉴·Ctrl+G와 같은 설정)
+        self.guide_btn = QToolButton()
+        self.guide_btn.setProperty("role", "pill")
+        self.guide_btn.setCheckable(True)
+        self.guide_btn.setChecked(self.settings.show_guide_frame)
+        self.guide_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.guide_btn.setIconSize(QSize(16, 16))
+        self.guide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.guide_btn.setAccessibleName("녹화 영역 테두리 보이기 또는 숨기기")
+        self._themed_icon(self.guide_btn, "guide")
+        self.guide_btn.toggled.connect(self._on_guide_btn)
+        self._sync_guide_btn()
         target_box = QHBoxLayout()
         target_box.addWidget(self.monitor_combo, 1)
         target_box.addWidget(self.region_label, 1)
+        target_box.addWidget(self.guide_btn)
         target_box.addWidget(self.reselect_btn)
         self.size_label = QLabel("—")
         self.size_label.setProperty("role", "value")
@@ -391,6 +422,14 @@ class MainWindow(QMainWindow):
         out_box.addWidget(self._tool("folder", "작업 폴더 열기", self.open_output_dir, size=18))
         out_box.addWidget(self._tool("folder_edit", "작업 폴더 변경", self.change_output_dir, size=18))
 
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("비워 두면 날짜·시간으로 저장")
+        self.name_edit.setToolTip("이번 녹화의 파일 이름(확장자 제외). 같은 이름이 있으면 '이름 (2)'로 저장하고, 저장 후에는 칸을 비웁니다.")
+        self.name_edit.setAccessibleName("녹화 파일 이름")
+        self.name_edit.setMaxLength(150)
+        self.name_edit.setClearButtonEnabled(True)
+        self.name_edit.textChanged.connect(self.controller.set_custom_name)
+
         quality_box = QHBoxLayout()
         quality_box.addWidget(self.fps_combo, 1)
         quality_box.addWidget(self.quality_combo, 1)
@@ -400,6 +439,7 @@ class MainWindow(QMainWindow):
             ("sparkle", "화질", quality_box),
             ("film", "인코더", self.encoder_label),
             ("folder", "작업 폴더", out_box),
+            ("save", "파일 이름", self.name_edit),
         ]
         for r, (icon_name, label, widget) in enumerate(rows):
             ic = QLabel()
@@ -437,18 +477,38 @@ class MainWindow(QMainWindow):
             lambda on: self._save_settings(replace(self.settings, minimize_on_record=on))
         )
         info.addWidget(self.minimize_check)
+        self.sound_check_check = QCheckBox("녹화 전에 띵띵 소리로 소리 장치 확인")
+        self.sound_check_check.setToolTip(
+            "녹화를 시작하기 전에 시스템 소리 장치로 '띵띵' 소리를 내보내고 들리는지 묻습니다.\n"
+            "안 들리면 다른 장치로 바꿔 들려주고, 들리는 장치를 저장한 뒤 녹화합니다.\n"
+            "출력 장치(모니터 스피커·광출력·헤드셋)가 여럿인 PC에서 소리 없는 영상이 만들어지는 일을 막습니다."
+        )
+        self.sound_check_check.setChecked(self.settings.sound_check_before_recording)
+        self.sound_check_check.toggled.connect(
+            lambda on: self._save_settings(replace(self.settings, sound_check_before_recording=on))
+        )
+        info.addWidget(self.sound_check_check)
         self.ffmpeg_warning = QPushButton("FFmpeg를 찾을 수 없습니다 — 진단 열기")
         self.ffmpeg_warning.clicked.connect(self.open_diagnostics)
         self.ffmpeg_warning.hide()
         info.addWidget(self.ffmpeg_warning)
         info.addStretch(1)
-        middle.addWidget(info_card, 2)
+        # 창이 낮으면 녹화 준비 칸은 겹치지 않고 스크롤된다
+        info_scroll = QScrollArea()
+        info_scroll.setWidgetResizable(True)
+        info_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        info_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        info_scroll.viewport().setAutoFillBackground(False)
+        info_scroll.setWidget(info_card)
+        info_scroll.setMinimumHeight(220)
+        middle.addWidget(info_scroll, 2)
         outer.addLayout(middle, 3)
 
         # 최근 녹화
         recent_card, recent_layout = self._card()
         rh = QHBoxLayout()
-        title = QLabel("최근 녹화")
+        title = QLabel("녹화 목록")
         title.setProperty("role", "section")
         self.recent_count = QLabel("0")
         self.recent_count.setProperty("role", "badge")
@@ -460,8 +520,8 @@ class MainWindow(QMainWindow):
         rh.addWidget(self._tool("play", "재생", lambda: self.recent.play(), size=18))
         rh.addWidget(self._tool("scissors", "선택한 녹화를 편집기에서 열기",
                                 lambda: self.open_editor([self.recent.selected_path()] if self.recent.selected_path() else None), size=18))
-        rh.addWidget(self._tool("subtitles", "선택한 녹화의 자막(SRT) 만들기",
-                                lambda: self.open_subtitles([self.recent.selected_path()] if self.recent.selected_path() else None), size=18))
+        rh.addWidget(self._tool("subtitles", "자막(SRT) 만들기 — 체크한 파일 모두, 체크가 없으면 고른 파일",
+                                lambda: self.open_subtitles(self.recent.target_paths() or None), size=18))
         rh.addWidget(self._tool("folder", "폴더에서 보기", self._reveal_selected, size=18))
         rh.addWidget(self._tool("trash", "휴지통으로 이동", lambda: self.recent.trash(), size=18))
         rh.addWidget(self._tool("refresh", "새로 고침", self.refresh_recent, size=18))
@@ -470,12 +530,19 @@ class MainWindow(QMainWindow):
         all_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         rh.addWidget(all_btn)
         recent_layout.addLayout(rh)
+        self.folder_bar = FolderBar(self.p)
+        self.folder_bar.folder_chosen.connect(self.set_library_dir)
+        self.folder_bar.home_requested.connect(lambda: self.set_library_dir(self.settings.output_dir))
+        self.folder_bar.remember_toggled.connect(self._on_library_remember)
+        recent_layout.addWidget(self.folder_bar)
         self.recent = RecentRecordings(self.p)
         self.recent.count_changed.connect(lambda n: self.recent_count.setText(str(n)))
         self.recent.edit_requested.connect(lambda path: self.open_editor([path]))
-        self.recent.subtitles_requested.connect(lambda path: self.open_subtitles([path]))
+        self.recent.subtitles_requested.connect(lambda paths: self.open_subtitles(list(paths)))
         self.recent.trashed.connect(lambda _p: self._refresh_library())
-        self.recent.setMinimumHeight(200)
+        self.recent.setMinimumHeight(150)
+        self.selection_bar = SelectionBar(self.recent, self.p)
+        recent_layout.addWidget(self.selection_bar)
         recent_layout.addWidget(self.recent)
         outer.addWidget(recent_card, 3)
 
@@ -518,7 +585,7 @@ class MainWindow(QMainWindow):
         self.record_btn.setAccessibleName("녹화 시작 또는 종료")
         self.record_btn.setIconSize(QSize(18, 18))
         self.record_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.record_btn.clicked.connect(self.controller.toggle_start_stop)
+        self.record_btn.clicked.connect(self._toggle_start_stop)
         bl.addWidget(self.pause_btn)
         bl.addWidget(self.record_btn)
 
@@ -569,7 +636,7 @@ class MainWindow(QMainWindow):
     def _reapply_theme(self) -> None:
         self.p = apply_theme(QApplication.instance(), self.settings.theme)
         icons.pixmap.cache_clear()
-        for w in (self.preview, self.recent, self.guide, *self.meters.values()):
+        for w in (self.preview, self.recent, self.guide, self.folder_bar, self.selection_bar, *self.meters.values()):
             w.set_palette(self.p)
         if self.library_dialog is not None:
             self.library_dialog.set_palette(self.p)
@@ -679,13 +746,31 @@ class MainWindow(QMainWindow):
         self.settings = self.profiles.update(self.settings, source_kind="region", last_region=rect.as_tuple())
         self._source_changed()
 
+    def _on_guide_btn(self, checked: bool) -> None:
+        if self.act_guide.isChecked() != checked:
+            self.act_guide.setChecked(checked)
+            self._toggle_guide()
+
+    def _sync_guide_btn(self) -> None:
+        on = self.act_guide.isChecked()
+        if self.guide_btn.isChecked() != on:
+            self.guide_btn.blockSignals(True)
+            self.guide_btn.setChecked(on)
+            self.guide_btn.blockSignals(False)
+        self.guide_btn.setText("영역 표시" if on else "영역 숨김")
+        self.guide_btn.setToolTip(
+            "바탕화면의 녹화 영역 테두리를 " + ("숨깁니다" if on else "다시 보여 줍니다")
+            + " (Ctrl+G). 숨겨도 그 영역은 그대로 녹화됩니다."
+        )  # fmt: skip
+
     def _toggle_guide(self) -> None:
         self.settings = self.profiles.update(self.settings, show_guide_frame=self.act_guide.isChecked())
+        self._sync_guide_btn()
         src = self.controller.source
         if self.settings.show_guide_frame and src is not None and src.kind == "region":
             self._show_guide(src.rect)
-        elif not self.controller.is_busy:
-            self.guide.hide()
+        else:
+            self.guide.hide()  # 녹화 중에도 바로 숨긴다 (영역은 그대로 녹화)
 
     def _source_changed(self) -> None:
         src = self.controller.source
@@ -695,6 +780,7 @@ class MainWindow(QMainWindow):
         self.monitor_combo.setVisible(not is_region)
         self.region_label.setVisible(is_region)
         self.reselect_btn.setVisible(is_region)
+        self.guide_btn.setVisible(is_region)
         if src is not None:
             self.size_label.setText(f"{src.rect.width} × {src.rect.height} px")
             self.region_label.setText(f"영역 ({src.rect.left}, {src.rect.top})")
@@ -849,12 +935,20 @@ class MainWindow(QMainWindow):
         self._save_settings(replace(self.settings, profile=profile))
 
     def _save_settings(self, settings: Settings) -> None:
+        old_output = self.settings.output_dir
         self.settings = settings
+        # 작업 폴더를 보고 있던 목록은 새 작업 폴더를 따라간다
+        if settings.output_dir != old_output and _same_dir(self.library_dir, old_output):
+            self.library_dir = Path(settings.output_dir)
         self.profiles.save(settings)
         self.controller.update_settings(settings)
         self.output_label.setText(settings.output_dir)
         self.output_label.setToolTip(settings.output_dir)
-        for check, value in ((self.auto_stop_check, settings.auto_stop_idle), (self.minimize_check, settings.minimize_on_record)):
+        for check, value in (
+            (self.auto_stop_check, settings.auto_stop_idle),
+            (self.minimize_check, settings.minimize_on_record),
+            (self.sound_check_check, settings.sound_check_before_recording),
+        ):
             if check.isChecked() != value:
                 check.blockSignals(True)
                 check.setChecked(value)
@@ -864,6 +958,7 @@ class MainWindow(QMainWindow):
             self.editor.set_same_folder(settings.editor_same_folder)
         if self.download_dialog is not None:
             self.download_dialog.set_output_dir(settings.output_dir)
+        self._update_folder_bar()
 
     @Slot(str)
     def _on_editor_output_dir(self, path: str) -> None:
@@ -909,20 +1004,48 @@ class MainWindow(QMainWindow):
         os.startfile(path)  # noqa: S606
 
     def refresh_recent(self) -> None:
-        self.recent.refresh(Path(self.settings.output_dir), find_ffmpeg(self.settings.ffmpeg_path))
+        self.recent.refresh(self.library_dir, find_ffmpeg(self.settings.ffmpeg_path))
         self._refresh_library()
 
     def _refresh_library(self) -> None:
         if self.library_dialog is not None and self.library_dialog.isVisible():
-            self.library_dialog.set_source(Path(self.settings.output_dir), find_ffmpeg(self.settings.ffmpeg_path))
+            self.library_dialog.set_source(self.library_dir, find_ffmpeg(self.settings.ffmpeg_path))
+
+    # ── 목록 폴더 ──────────────────────────────────────────────────────────
+    def set_library_dir(self, folder: str | Path) -> None:
+        """녹화 목록이 보여 줄 폴더를 바꾼다. 녹화 저장 위치(작업 폴더)는 그대로다."""
+        path = Path(folder)
+        if not path.is_dir():
+            QMessageBox.warning(self, "폴더 열기", f"폴더를 찾을 수 없습니다.\n{path}")
+            return
+        self.library_dir = path
+        s = self.settings
+        changes: dict = {"library_recent_dirs": remember_recent_dir(s.library_recent_dirs, str(path))}
+        if s.library_remember:
+            changes["library_dir"] = str(path)  # 기억 중이면 바꾼 폴더를 기억한다
+        self._save_settings(replace(s, **changes))
+        self.refresh_recent()
+
+    @Slot(bool)
+    def _on_library_remember(self, on: bool) -> None:
+        self._save_settings(replace(self.settings, library_remember=on, library_dir=str(self.library_dir) if on else ""))
+        self.statusBar().showMessage(
+            f"이 폴더를 기억합니다. 다음에 vCAM을 열어도 이 폴더를 보여 줍니다: {self.library_dir}" if on
+            else "폴더 위치 기억을 해제했습니다. 다음 실행부터 작업 폴더를 보여 줍니다.", 6000
+        )  # fmt: skip
+
+    def _update_folder_bar(self) -> None:
+        if hasattr(self, "folder_bar"):
+            self.folder_bar.set_state(str(self.library_dir), self.settings.output_dir,
+                                      self.settings.library_remember, self.settings.library_recent_dirs)  # fmt: skip
 
     def open_library(self) -> None:
         """작업 폴더의 모든 파일을 큰 썸네일로 보여 주는 창. 이미 열려 있으면 앞으로 가져온다."""
         if self.library_dialog is None:
-            dialog = RecordingsLibraryDialog(self.p, Path(self.settings.output_dir), find_ffmpeg(self.settings.ffmpeg_path), self)
+            dialog = RecordingsLibraryDialog(self.p, self.library_dir, find_ffmpeg(self.settings.ffmpeg_path), self)
             dialog.edit_requested.connect(lambda path: self.open_editor([path]))
-            dialog.subtitles_requested.connect(lambda path: self.open_subtitles([path]))
-            dialog.trashed.connect(lambda _p: self.recent.refresh(Path(self.settings.output_dir), find_ffmpeg(self.settings.ffmpeg_path)))
+            dialog.subtitles_requested.connect(lambda paths: self.open_subtitles(list(paths)))
+            dialog.trashed.connect(lambda _p: self.recent.refresh(self.library_dir, find_ffmpeg(self.settings.ffmpeg_path)))
             screen = self.screen().availableGeometry()
             dialog.resize(min(1100, screen.width() - 80), min(800, screen.height() - 80))
             self.library_dialog = dialog
@@ -936,6 +1059,8 @@ class MainWindow(QMainWindow):
         path = self.recent.selected_path()
         if path:
             reveal_in_explorer(path)
+        elif self.library_dir.is_dir():
+            os.startfile(self.library_dir)  # noqa: S606
         else:
             self.open_output_dir()
 
@@ -1079,7 +1204,7 @@ class MainWindow(QMainWindow):
         self.act_pause.setEnabled(recording)
         self.act_pause.setText(("재개" if state is RecordingState.PAUSED else "일시정지") + "\tF10")
         for w in (self.mode_display, self.mode_region, self.monitor_combo, self.reselect_btn, self.fps_combo,
-                  self.quality_combo, self.act_region, self.monitor_menu):  # fmt: skip
+                  self.quality_combo, self.act_region, self.monitor_menu, self.name_edit):  # fmt: skip
             w.setEnabled(not busy)
         if hasattr(self, "audio_toggles"):
             self._refresh_audio_controls()
@@ -1106,7 +1231,7 @@ class MainWindow(QMainWindow):
         if m.black_screen:
             warnings.append(("검은 화면", BLACK_SCREEN_NOTICE))
         if m.audio_silent:
-            warnings.append(("소리 없음", SILENT_AUDIO_NOTICE))
+            warnings.append(("소리 녹음 안 됨", SILENT_AUDIO_NOTICE))
         if m.idle_stop_in_s is not None:
             warnings.append((f"자동 종료 {m.idle_stop_in_s:.0f}초 전",
                              "화면과 소리에 변화가 없어 곧 녹화를 자동으로 마칩니다. 계속하려면 화면을 움직이거나 소리를 내세요."))  # fmt: skip
@@ -1118,11 +1243,19 @@ class MainWindow(QMainWindow):
         elif not m.audio_missing:
             self._missing_alerted = False
         if m.audio_silent and not self._silence_alerted:
-            # 창이 트레이/최소화 상태일 수 있으므로 소리로도 알린다. 상태 표시줄 안내는 컨트롤러 notice가 띄운다.
+            # 경고음은 울리지 않는다: 시스템 소리 녹음이 그 경고음을 다시 잡아 '소리가 난다'고 보고, 5초 뒤 또 울리는
+            # 8초 주기 되먹임이 생겨 영상에 녹음되고 자동 종료도 막았다(2026-11-12). 접힌 녹화 바를 펼쳐 알린다.
             self._silence_alerted = True
-            _alert_beep()
         elif not m.audio_silent:
             self._silence_alerted = False
+        if m.audio_silent or m.audio_missing:
+            # 소리가 녹음되지 않는 동안에는 녹화 바를 접지 않고 경고를 계속 보여 준다(사라지면 몇 초 뒤 다시 접힌다)
+            self.bar.reveal()
+        if m.idle_stop_in_s is not None and not self._idle_alerted:
+            self._idle_alerted = True
+            self.bar.reveal(int((m.idle_stop_in_s + 2) * 1000))  # 자동 종료까지 남은 시간을 보여 준다
+        elif m.idle_stop_in_s is None:
+            self._idle_alerted = False
         if self.guide.isVisible() and self.controller.state is RecordingState.RECORDING:
             self.guide.set_status(f"REC {elapsed}")
         elif self.guide.isVisible() and self.controller.state is RecordingState.PAUSED:
@@ -1137,6 +1270,7 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_saved(self, result: RecordingResult) -> None:
         self._last_result = result
+        self.name_edit.clear()  # 직접 정한 이름은 한 번만 쓴다: 다음 녹화가 같은 이름 (2)로 쌓이지 않게
         info = result.media
         note = " (복구됨)" if result.recovered else ""
         self.result_label.setText(f"저장됨{note}: {result.path.name}  ·  {format_duration(info.duration_s)}  ·  {format_bytes(info.size_bytes)}")
@@ -1192,12 +1326,52 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    # ── 녹화 시작 전 소리 확인 ─────────────────────────────────────────────
+    def _toggle_start_stop(self) -> None:
+        """녹화 중이면 멈추고, 아니면 (켜져 있을 때) 소리 확인 창을 거쳐 녹화를 시작한다."""
+        c = self.controller
+        starting = c.state in (RecordingState.READY, RecordingState.REVIEW, RecordingState.ERROR) and c.source is not None
+        if not starting or not self._needs_sound_check():
+            c.toggle_start_stop()
+            return
+        if self._sound_check_open:
+            return
+        if self.isMinimized() or not self.isVisible():
+            self._restore_window()
+        self._sound_check_open = True
+        try:
+            dialog = SoundCheckDialog(self.settings.system_audio_device, self.p, self)
+            accepted = dialog.exec() == SoundCheckDialog.DialogCode.Accepted
+        finally:
+            self._sound_check_open = False
+        if not accepted:
+            self.statusBar().showMessage("녹화를 시작하지 않았습니다.", 4000)
+            return
+        changed = dialog.chosen_device_id != self.settings.system_audio_device
+        self._save_settings(replace(self.settings, system_audio_device=dialog.chosen_device_id,
+                                    sound_check_before_recording=dialog.ask_again))  # fmt: skip
+        if changed:
+            log.info("소리 확인: 시스템 소리 장치를 바꿨습니다 → %s", dialog.chosen_device_id or "기본 장치")
+            self._load_audio_devices()  # 메인 창 장치 목록도 맞춘다
+        self.controller.start()
+
+    def _needs_sound_check(self) -> bool:
+        return self.settings.sound_check_before_recording and self.settings.profile.system_audio_enabled
+
+    @Slot(str, str)
+    def _on_audio_device_switched(self, kind: str, device_id: str) -> None:
+        """녹화 중 무음이라 소리가 나는 장치로 자동 전환했다: 다음 녹화도 그 장치를 쓰도록 저장한다."""
+        field = "system_audio_device" if kind == "system" else "mic_device"
+        self.settings = replace(self.settings, **{field: device_id})
+        self.profiles.save(self.settings)
+        self._load_audio_devices()
+
     @Slot(str)
     def _on_hotkey(self, name: str) -> None:
         if self._selector is not None:
             return
         if name == "start_stop":
-            self.controller.toggle_start_stop()
+            self._toggle_start_stop()
         elif name == "pause":
             self.controller.toggle_pause()
 
@@ -1221,7 +1395,7 @@ class MainWindow(QMainWindow):
         """저장한 영상에서 SRT 자막을 만든다. 파일을 넘기지 않으면 고르는 창을 띄운다."""
         files = [p for p in (paths or []) if p]
         if not files:
-            start = self.settings.output_dir
+            start = str(self.library_dir)
             names, _ = QFileDialog.getOpenFileNames(
                 self, "자막을 만들 영상·소리 파일 선택", start,
                 "영상·소리 파일 (*.mp4 *.mkv *.webm *.mov *.avi *.m4v *.ts *.wav *.mp3 *.m4a *.flac *.ogg *.opus);;모든 파일 (*.*)",
@@ -1250,6 +1424,7 @@ class MainWindow(QMainWindow):
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dialog.settings_changed.connect(lambda changes: self._save_settings(replace(self.settings, **changes)))
         dialog.destroyed.connect(lambda *_: setattr(self, "subtitle_dialog", None))
+        dialog.job_finished.connect(self.refresh_recent)  # 목록의 '자막 있음' 표시를 새로 고친다
         self.subtitle_dialog = dialog
         dialog.show()
 

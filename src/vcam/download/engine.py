@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from vcam.download import site_login
 from vcam.encoding.ffmpeg import FfmpegPaths
 from vcam.util.paths import app_data_dir, cache_dir, redact_path
 
@@ -39,7 +40,16 @@ COOKIE_SOURCES = (
 COOKIE_PRIVACY_NOTE = (
     "로그인해야 보이는 영상(비공개·팔로워 전용·연령 확인)을 받을 때 이 PC의 브라우저에 저장된 로그인 쿠키를 읽어 "
     "그 영상 사이트에만 보냅니다. 다른 곳으로 보내거나 따로 저장하지 않습니다. "
-    "Chrome·Edge 최신 버전은 쿠키 암호화 때문에 읽지 못할 수 있으니 그때는 Firefox 또는 cookies.txt 파일을 쓰세요."
+    "Chrome·Edge 최신 버전은 쿠키 암호화 때문에 읽지 못할 수 있으니 그때는 Firefox 또는 cookies.txt 파일을 쓰세요. "
+    "샤오홍슈는 이 설정과 관계없이 vCAM의 샤오홍슈 창에서 로그인한 쿠키를 씁니다."
+)
+XHS_LISTING_HINT = (
+    "샤오홍슈 검색 결과·목록 페이지는 바로 받을 수 없습니다. 내려받기 창의 '샤오홍슈 창'에서 열고 "
+    "영상을 담은 뒤 창을 닫으세요 ('이 영상 담기' 또는 '이 페이지 영상 모두 담기')."
+)
+XHS_NO_VIDEO_HINT = (
+    "샤오홍슈가 영상 정보를 주지 않았습니다. 사진 게시물이거나, 로그인이 풀렸거나, 주소에 xsec_token이 없을 수 있습니다. "
+    "내려받기 창의 '샤오홍슈 창'에서 로그인한 뒤 영상을 열어 '이 영상 담기'를 누르고 창을 닫아 주세요."
 )
 # 로그인·연령 확인을 요구하는 오류 문구 (yt-dlp 추출기마다 표현이 다르다)
 _LOGIN_RE = re.compile(
@@ -274,7 +284,7 @@ def probe(url: str, options: DownloadOptions, js_runtime: tuple[str, Path] | Non
         with yt_dlp.YoutubeDL(_probe_options(options, js_runtime)) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.DownloadError as exc:
-        raise DownloadError(_friendly_error(str(exc))) from exc
+        raise DownloadError(_friendly_error(str(exc), url)) from exc
     if info is None:
         raise DownloadError("주소에서 영상 정보를 읽지 못했습니다.")
     if info.get("_type") == "playlist":
@@ -293,9 +303,14 @@ def probe(url: str, options: DownloadOptions, js_runtime: tuple[str, Path] | Non
     )  # fmt: skip
 
 
-def _friendly_error(message: str) -> str:
+def _friendly_error(message: str, url: str = "") -> str:
     text = message.replace("ERROR: ", "").strip()
     lowered = text.lower()
+    if url and site_login.site_for_url(url) is site_login.XIAOHONGSHU:
+        if "unsupported url" in lowered:
+            return XHS_LISTING_HINT
+        if "no video formats" in lowered or "initial state" in lowered:
+            return XHS_NO_VIDEO_HINT
     if "unsupported url" in lowered:
         return "지원하지 않는 주소입니다. 영상 페이지 주소를 넣어 주세요."
     if "private video" in lowered:
@@ -460,7 +475,7 @@ def download(
     except yt_dlp.utils.DownloadError as exc:
         if cancel():
             raise Cancelled() from exc
-        raise DownloadError(_friendly_error(str(exc))) from exc
+        raise DownloadError(_friendly_error(str(exc), url)) from exc
     except Exception as exc:  # noqa: BLE001 - yt-dlp 내부 오류도 사용자에게 한 줄로
         if cancel():
             raise Cancelled() from exc

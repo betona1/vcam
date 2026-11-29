@@ -10,6 +10,8 @@ import logging
 import shutil
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +46,7 @@ from vcam.util.paths import (
     is_writable_dir,
     new_session_id,
     render_filename,
+    sanitize_filename,
     sessions_dir,
 )
 
@@ -92,6 +95,7 @@ class _Bridge(QObject):
     finished = Signal(object)
     fatal = Signal(object)
     notice = Signal(str)
+    active_output = Signal(object)  # sound_check.OutputLevel: 소리가 나는 다른 출력 장치
 
 
 class RecordingController(QObject):
@@ -101,9 +105,24 @@ class RecordingController(QObject):
     recording_saved = Signal(object)  # RecordingResult
     error_raised = Signal(object)  # UserFacingError
     notice = Signal(str)
+    audio_device_switched = Signal(str, str)  # (kind, device_id): 무음이라 소리가 나는 장치로 자동 전환함 → 설정에 저장
 
-    def __init__(self, settings: Settings, parent: QObject | None = None, audio: AudioService | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        parent: QObject | None = None,
+        audio: AudioService | None = None,
+        probe_outputs: Callable[[], list] | None | bool = True,
+    ) -> None:
         super().__init__(parent)
+        # 무음일 때 다른 출력 장치에서 소리가 나는지 들어 보는 함수. True = 실제 WASAPI, None/False = 끔(테스트)
+        if probe_outputs is True:
+            from vcam.audio.sound_check import probe_output_levels
+
+            probe_outputs = probe_output_levels
+        self._probe_factory: Callable[[], list] | None = probe_outputs or None
+        self._switched_notes: list[str] = []
+        self._no_audio_notes: list[str] = []
         self.settings = settings
         self.audio = audio or AudioService()
         self._tracks: list[AudioTrack] = []
@@ -124,12 +143,14 @@ class RecordingController(QObject):
         self._prepared: dict | None = None
         self._countdown_left = 0
         self._stem = ""
+        self.custom_name = ""  # 비어 있으면 파일명 템플릿을 쓴다
 
         self._bridge = _Bridge(self)
         self._bridge.prepared.connect(self._on_prepared)
         self._bridge.finished.connect(self._on_finished)
         self._bridge.fatal.connect(self._on_fatal)
         self._bridge.notice.connect(self.notice)
+        self._bridge.active_output.connect(self._on_active_output)
 
         self._countdown_timer = QTimer(self, interval=1000)
         self._countdown_timer.timeout.connect(self._on_countdown)
@@ -165,6 +186,16 @@ class RecordingController(QObject):
     def audio_config(self) -> AudioConfig:
         p, s = self.settings.profile, self.settings
         return AudioConfig(p.system_audio_enabled, s.system_audio_device, p.microphone_enabled, s.mic_device)
+
+    def set_custom_name(self, name: str) -> None:
+        """다음 녹화의 파일 이름(확장자 제외). 빈 문자열이면 파일명 템플릿으로 정한다. 녹화 중 바꿔도 지금 녹화에는 쓰지 않는다."""
+        self.custom_name = name or ""
+
+    def output_stem(self, now: datetime) -> str:
+        """저장할 파일 이름. 쓸 수 없는 문자는 `_`로 바꾸고, 같은 이름이 있으면 저장 때 `이름 (2)`가 된다."""
+        if self.custom_name.strip():
+            return sanitize_filename(self.custom_name.strip())
+        return render_filename(self.settings.filename_template, now)
 
     def apply_audio_settings(self) -> None:
         self.audio.configure(self.audio_config())
@@ -379,12 +410,21 @@ class RecordingController(QObject):
         assert prepared is not None and source is not None
         paths = SessionPaths.in_dir(prepared["dir"])
         self._paths = paths
-        self._stem = render_filename(self.settings.filename_template, datetime.now())
+        self._stem = self.output_stem(datetime.now())
         profile = self.settings.profile
         clock = SessionClock()
         self._tracks = self.audio.begin_recording(clock, paths.directory)
         for problem in prepared.get("audio_failed", []):
             self.notice.emit(f"지금은 소리가 녹음되지 않습니다 — {problem}. 장치가 다시 연결되면 자동으로 이어서 녹음합니다.")
+        # 소리를 켜 두었는데 트랙이 하나도 만들어지지 않으면 결과가 '오디오 없음'이 된다. 조용히 넘어가지 않는다.
+        recorded = {t.label for t in self._tracks}
+        self._no_audio_notes = [
+            f"{TRACK_LABELS[k]}를 켜 두었지만 장치를 준비하지 못해 소리 없이 녹화했습니다."
+            for k in self.audio_config().wanted() if k not in recorded
+        ]
+        for note in self._no_audio_notes:
+            log.warning(note)
+            self.notice.emit(note)
         write_session_meta(paths, {
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "output_stem": self._stem,
@@ -425,6 +465,7 @@ class RecordingController(QObject):
         self._silence.reset()
         self._silence_notified = False
         self._silence_seen = False
+        self._switched_notes = []
         self._quiet.reset()
         self._auto_stopped = False
         self._metrics_timer.start()
@@ -513,7 +554,9 @@ class RecordingController(QObject):
             return
         if self.state is RecordingState.RECOVERING:
             self._fire(Command.RECOVERED)
-        extra_notes = [SILENT_AUDIO_NOTE] if self._silence_seen else []
+        extra_notes = [*self._switched_notes, *self._no_audio_notes]
+        if self._silence_seen:
+            extra_notes.append(SILENT_AUDIO_NOTE)
         if self._auto_stopped:
             extra_notes.append(AUTO_STOP_NOTE)
         self.recording_saved.emit(RecordingResult(
@@ -554,9 +597,47 @@ class RecordingController(QObject):
             self._silence_notified = self._silence_seen = True
             log.warning("시스템 소리가 %.0f초 이상 디지털 무음입니다 (장치: %s)", self._silence.hold_s, self._audio_device.get("system", "?"))
             self.notice.emit(SILENT_AUDIO_NOTICE)
+            self._look_for_active_output()
         elif not silent and self._silence_notified:
             self._silence_notified = False
             self.notice.emit("시스템 소리가 다시 잡힙니다.")
+
+    def _look_for_active_output(self) -> None:
+        """녹음 중인 장치가 무음이면, 다른 출력 장치에서 소리가 나고 있는지 작업 스레드에서 잠깐 들어 본다.
+        무음 구간마다 한 번만 실행한다(_silence_notified가 소리가 돌아올 때까지 다시 부르지 않게 막는다)."""
+        worker = self.audio.worker("system")
+        if worker is None or self._probe_factory is None:
+            return
+        current_id = worker.device_id
+        probe = self._probe_factory
+
+        def work() -> None:
+            try:
+                levels = probe()
+            except Exception:  # noqa: BLE001 - 찾기 실패는 무음 경고만 남기면 된다
+                log.warning("소리가 나는 출력 장치를 찾지 못했습니다", exc_info=True)
+                return
+            from vcam.audio.sound_check import pick_active
+
+            found = pick_active(levels, exclude_id=current_id)
+            if found is not None:
+                self._bridge.active_output.emit(found)
+
+        threading.Thread(target=work, name="vcam-output-probe", daemon=True).start()
+
+    @Slot(object)
+    def _on_active_output(self, found) -> None:
+        """녹음 중인 장치는 무음인데 다른 장치에서 소리가 난다: 그 장치로 바꿔 이어서 녹음한다."""
+        if self.state is not RecordingState.RECORDING or not self._silence_notified:
+            return  # 그 사이 소리가 돌아왔거나 녹화가 끝났다
+        before = self._audio_device.get("system", "?")
+        if not self.audio.switch_device("system", found.id):
+            return
+        log.warning("시스템 소리 자동 전환: '%s'는 무음, '%s'에서 소리가 나서 그 장치로 바꿉니다", before, found.name)
+        self._switched_notes.append(f"시스템 소리가 '{before}'에서 나지 않아, 소리가 나던 '{found.name}'로 바꿔 녹음했습니다.")
+        self.settings = replace(self.settings, system_audio_device=found.id)
+        self.audio_device_switched.emit("system", found.id)
+        self.notice.emit(f"'{before}'에서 소리가 나지 않아, 소리가 나는 '{found.name}'로 바꿔 녹음합니다.")
 
     def _audio_missing(self) -> tuple[str, ...]:
         """녹화 중 장치가 끊겨 지금 녹음되지 않는 소리 트랙 이름(예: '시스템 소리')."""

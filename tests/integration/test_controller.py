@@ -20,12 +20,12 @@ def fake_audio():
     return AudioService(lambda kind, _d: FakeAudioSource(channels=2 if kind == "system" else 1))
 
 
-def make_controller(tmp_path, audio=None, mic=True):
+def make_controller(tmp_path, audio=None, mic=True, probe=None):
     settings = Settings(
         output_dir=str(tmp_path / "out"), countdown_s=1, capture_backend="mss",
         profile=RecordingProfile(fps=30, encoder_preference="x264", system_audio_enabled=True, microphone_enabled=mic),
     )  # fmt: skip
-    c = RecordingController(settings, audio=audio or fake_audio())
+    c = RecordingController(settings, audio=audio or fake_audio(), probe_outputs=probe)
     primary = next(m for m in list_monitors() if m.is_primary)
     rect = Rect(primary.rect.left + 50, primary.rect.top + 50, 400, 300)
     c.set_source(CaptureSource("region", rect, "테스트 영역"))
@@ -174,6 +174,50 @@ def test_silent_system_audio_warns_during_recording_and_notes_result(qtbot, tmp_
         c.shutdown()
 
 
+def test_silent_device_switches_to_the_output_that_is_actually_playing(qtbot, tmp_path, ffmpeg):
+    """2026-11-12 회귀: 출력 장치가 4개인 PC에서 vCAM이 무음 장치(광출력)를 녹음하는 동안 소리는 모니터(AAA)로 나가
+    10번 넘게 소리 없는 영상이 만들어졌다. 녹음 중인 장치가 무음이고 다른 장치에서 소리가 나면 그 장치로 바꿔 이어서 녹음한다."""
+    from vcam.audio.sound_check import OutputLevel
+
+    opened: list[str] = []
+
+    def factory(kind, device_id):
+        opened.append(device_id)
+        return FakeAudioSource(channels=2, amplitude=0.3 if device_id == "monitor" else 0.0)
+
+    probe_calls = []
+
+    def probe():
+        probe_calls.append(1)
+        return [
+            OutputLevel("optical", "광출력", False, -120.0),
+            OutputLevel("monitor", "모니터 스피커", True, -18.0),
+        ]
+
+    c = make_controller(tmp_path, audio=AudioService(factory), mic=False, probe=probe)
+    c._silence.hold_s = 1.0
+    switched, notices = [], []
+    c.audio_device_switched.connect(lambda kind, dev: switched.append((kind, dev)))
+    c.notice.connect(notices.append)
+    try:
+        c.start()
+        qtbot.waitUntil(lambda: c.state is RecordingState.RECORDING, timeout=10_000)
+        qtbot.waitUntil(lambda: bool(switched), timeout=8_000)
+        assert switched == [("system", "monitor")]
+        assert c.settings.system_audio_device == "monitor"
+        assert any("모니터 스피커" in n and "바꿔 녹음" in n for n in notices)
+        qtbot.waitUntil(lambda: opened[-1] == "monitor", timeout=3_000)
+        qtbot.wait(1500)
+        with qtbot.waitSignal(c.recording_saved, timeout=30_000) as saved:
+            c.stop()
+        result = saved.args[0]
+        assert any("모니터 스피커" in n for n in result.notes)
+        assert result.media.audio_codec == "aac"
+        assert len(probe_calls) == 1, "무음 구간마다 한 번만 찾아본다"
+    finally:
+        c.shutdown()
+
+
 def test_audible_system_audio_never_warns(qtbot, controller):
     controller._silence.hold_s = 0.5
     metrics = []
@@ -290,3 +334,14 @@ def test_recording_starts_without_sound_device_and_picks_it_up_when_it_returns(q
         assert any("소리 없이 저장했습니다" in n for n in result.notes), result.notes
     finally:
         c.shutdown()
+
+
+def test_custom_name_becomes_file_name(qtbot, controller, tmp_path):
+    controller.set_custom_name("주간 회의")
+    for expected in ("주간 회의.mp4", "주간 회의 (2).mp4"):  # 같은 이름이면 덮어쓰지 않는다
+        controller.start()
+        qtbot.waitUntil(lambda: controller.state is RecordingState.RECORDING, timeout=10_000)
+        qtbot.wait(800)
+        with qtbot.waitSignal(controller.recording_saved, timeout=30_000) as saved:
+            controller.stop()
+        assert saved.args[0].path == tmp_path / "out" / expected

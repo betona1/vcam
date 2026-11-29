@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,7 @@ log = logging.getLogger(__name__)
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov"}
 AUDIO_SUFFIXES = {".mp3", ".m4a"}  # 인터넷 영상에서 소리만 내려받은 파일
 LIBRARY_SUFFIXES = VIDEO_SUFFIXES | AUDIO_SUFFIXES
+_LANG_SRT = re.compile(r"[a-z]{2,3}(?:-[a-z]{2,4})?(?: \(\d+\))?\.srt")  # ko.srt, zh-hans.srt, ko (2).srt
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,20 @@ def list_recordings(directory: Path, limit: int = 30) -> list[Path]:
     ]  # fmt: skip
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return files[:limit]
+
+
+def subtitle_names(directory: Path) -> set[str]:
+    """폴더 안 자막 파일(.srt) 이름들(소문자). 목록에서 '자막 있음'을 표시할 때 쓴다."""
+    try:
+        return {p.name.lower() for p in directory.iterdir() if p.suffix.lower() == ".srt"}
+    except OSError:
+        return set()
+
+
+def has_subtitle(path: Path, names: set[str]) -> bool:
+    """`영상이름.<언어>.srt` (또는 `영상이름.srt`)가 같은 폴더에 있는지."""
+    stem = path.stem.lower()
+    return any(n == f"{stem}.srt" or (n.startswith(f"{stem}.") and _LANG_SRT.fullmatch(n[len(stem) + 1 :])) for n in names)
 
 
 def thumbnail_for(ffmpeg: FfmpegPaths, path: Path, media: MediaInfo | None) -> Path | None:

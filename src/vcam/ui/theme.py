@@ -54,8 +54,24 @@ def apply_theme(app: QApplication, theme: str) -> Palette:
     return p
 
 
+def _check_image(color: str) -> str:
+    """목록 체크박스에 그릴 체크 표시 SVG 파일 경로(스타일시트 url용). 만들 수 없으면 빈 문자열."""
+    from vcam.ui import icons
+    from vcam.util.paths import cache_dir
+
+    try:
+        path = cache_dir() / f"check_{color.lstrip('#')}.svg"
+        if not path.exists():
+            path.write_bytes(icons.svg_for("check", color).replace(b'stroke-width="1.9"', b'stroke-width="3"'))
+        return path.as_posix()
+    except OSError:
+        return ""
+
+
 def stylesheet(p: Palette) -> str:
     rc, rk = RADIUS_CONTROL, RADIUS_CARD
+    check = _check_image(p.accent_text)
+    check_rule = f"image: url({check});" if check else ""
     return f"""
     QWidget {{ color: {p.text}; }}
     QMainWindow, QDialog {{ background: {p.bg}; }}
@@ -116,6 +132,12 @@ def stylesheet(p: Palette) -> str:
     QListWidget::item {{ border-radius: {rc}px; padding: 4px; margin: 1px 0; }}
     QListWidget::item:hover {{ background: {p.surface2}; }}
     QListWidget::item:selected {{ background: {p.surface2}; color: {p.text}; border: 1px solid {p.accent}; }}
+    QListWidget::indicator {{ width: 18px; height: 18px; border: 1.5px solid {p.muted}; border-radius: 4px; background: {p.surface}; }}
+    QListWidget::indicator:hover {{ border-color: {p.accent}; }}
+    QListWidget::indicator:checked {{ background: {p.accent}; border-color: {p.accent}; {check_rule} }}
+    QToolButton#folderPath {{ text-align: left; padding: 4px 8px; border: 1px solid {p.border}; border-radius: {rc}px; background: {p.surface2}; }}
+    QToolButton#folderPath:hover {{ border-color: {p.accent}; }}
+    QToolButton#folderPath::menu-indicator {{ image: none; width: 0; }}
 
     QTreeWidget {{ background: {p.surface}; border: 1px solid {p.border}; border-radius: {rk}px; outline: none; }}
     QTreeWidget::item {{ padding: 4px; }}

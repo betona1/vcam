@@ -10,10 +10,11 @@ import logging
 import os
 import weakref
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import shiboken6
-from PySide6.QtCore import QObject, QSize, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QSize, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -37,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from vcam.download import engine
+from vcam.download import engine, site_login
 from vcam.download.engine import (
     AUDIO_FORMATS,
     COOKIE_PRIVACY_NOTE,
@@ -104,6 +105,8 @@ class DownloadDialog(QDialog):
         self._output_dir = settings.output_dir
         self._rows: dict[int, QTreeWidgetItem] = {}
         self._handed_to_subtitles: set[int] = set()
+        self._pending_site_urls: list[str] = []  # 로그인하면 자동으로 추가할 주소
+        self._site_dialog = None  # SiteLoginDialog (처음 열 때 만든다)
         self._bridge = _Bridge(self)
         self._bridge.changed.connect(self._on_item_changed)
         self._bridge.log.connect(self._append_log)
@@ -136,7 +139,7 @@ class DownloadDialog(QDialog):
 
         url_row = QHBoxLayout()
         self.edt_url = QLineEdit()
-        self.edt_url.setPlaceholderText("YouTube · TikTok · Instagram 등 영상·재생목록 주소를 붙여 넣고 Enter (여러 줄 붙여 넣기 가능)")
+        self.edt_url.setPlaceholderText("YouTube · TikTok · Instagram · 샤오홍슈(로그인 필요) 등 영상·재생목록 주소를 붙여 넣고 Enter (여러 줄 가능)")
         self.edt_url.setAccessibleName("영상 주소")
         self.edt_url.setClearButtonEnabled(True)
         self.edt_url.returnPressed.connect(self.add_from_input)
@@ -228,6 +231,16 @@ class DownloadDialog(QDialog):
         self.lbl_cookie_hint.setProperty("role", "muted")
         self.lbl_cookie_hint.setWordWrap(True)
         form.addRow("", self.lbl_cookie_hint)
+
+        xhs_row = QHBoxLayout()
+        self.lbl_xhs = QLabel()
+        self.lbl_xhs.setWordWrap(True)
+        self.btn_xhs = QPushButton(icons.icon("link", self.p.text), "샤오홍슈 창 열기 (로그인·영상 고르기)…")
+        self.btn_xhs.setAccessibleName("샤오홍슈 로그인과 영상 고르기 창 열기")
+        self.btn_xhs.clicked.connect(lambda: self.open_site_login(site_login.XIAOHONGSHU))
+        xhs_row.addWidget(self.lbl_xhs, 1)
+        xhs_row.addWidget(self.btn_xhs)
+        form.addRow("샤오홍슈", xhs_row)
         layout.addWidget(grp)
 
         save_row = QHBoxLayout()
@@ -291,6 +304,13 @@ class DownloadDialog(QDialog):
         self._update_kind_widgets()
         self._update_subtitle_widgets()
         self._update_cookie_widgets()
+        self._update_site_widgets()
+
+    def _update_site_widgets(self) -> None:
+        if site_login.has_login(site_login.XIAOHONGSHU):
+            self.lbl_xhs.setText("✔ 로그인됨 — 샤오홍슈 주소는 저장한 로그인으로 받습니다.")
+        else:
+            self.lbl_xhs.setText("로그인해야 받을 수 있습니다. 창을 열어 QR 코드나 전화번호로 로그인하세요.")
 
     def _engine_text(self) -> str:
         avail = engine.availability()
@@ -423,11 +443,102 @@ class DownloadDialog(QDialog):
             QMessageBox.warning(self, "작업 폴더", f"작업 폴더를 만들 수 없습니다: {exc}")
             return []
         self.settings_changed.emit(self._settings_changes())
-        items = [self.queue.add(url, options) for url in urls]
+        planned = self._route_site_urls(urls, options)
+        items = [self.queue.add(url, opts) for url, opts in planned]
         self.edt_url.clear()
+        if not items:
+            return []
         self.btn_cancel_all.setEnabled(True)
         log.info("내려받기 추가: %d개, %s, %s", len(items), options.kind, options.quality_label)
         return items
+
+    def _route_site_urls(self, urls: list[str], options: DownloadOptions) -> list[tuple[str, DownloadOptions]]:
+        """로그인이 필요한 사이트(샤오홍슈) 주소를 걸러 낸다.
+
+        - 검색 결과·목록 페이지: 받을 수 없으니 샤오홍슈 창에서 열어 영상을 고르게 한다.
+        - 로그인 전: 로그인 창을 열고, 로그인하면 그 주소들을 자동으로 다시 추가한다.
+        - 로그인 후: 저장한 쿠키 파일을 그 항목에만 쓴다 (다른 사이트에는 보내지 않는다).
+        """
+        site = site_login.XIAOHONGSHU
+        planned: list[tuple[str, DownloadOptions]] = []
+        listings: list[str] = []
+        waiting: list[str] = []
+        for url in urls:
+            if site_login.site_for_url(url) is not site:
+                planned.append((url, options))
+                continue
+            kind = site_login.xhs_url_kind(url)
+            if kind == "listing":
+                listings.append(url)
+            elif not site_login.has_login(site):
+                waiting.append(url)
+            else:
+                if kind == "note" and not site_login.xhs_has_token(url):
+                    self._append_log("샤오홍슈: 주소에 xsec_token이 없어 막힐 수 있습니다. 실패하면 샤오홍슈 창에서 영상을 열어 '이 영상 담기'를 누르세요.")
+                cookie = str(site_login.cookie_file(site))
+                planned.append((site_login.xhs_note_download_url(url), replace(options, cookies_browser="file", cookies_file=cookie)))
+        if listings:
+            answer = QMessageBox.question(
+                self, "샤오홍슈",
+                "샤오홍슈 검색 결과·목록 페이지는 바로 받을 수 없습니다.\n"
+                "vCAM의 샤오홍슈 창에서 이 페이지를 열어 영상을 고를까요?\n"
+                "(로그인한 뒤 '이 영상 담기' 또는 '이 페이지 영상 모두 담기'를 누르고 창을 닫으면 받기 시작)",
+            )  # fmt: skip
+            if answer == QMessageBox.StandardButton.Yes:
+                self.open_site_login(site, listings[0])
+        if waiting:
+            answer = QMessageBox.question(
+                self, "샤오홍슈 로그인 필요",
+                "샤오홍슈는 로그인해야 영상을 받을 수 있습니다.\n"
+                "vCAM 안의 샤오홍슈 창에서 QR 코드나 전화번호로 로그인할까요?\n"
+                f"로그인한 뒤 그 창을 닫으면 주소 {len(waiting)}개를 받기 시작합니다.",
+            )  # fmt: skip
+            if answer == QMessageBox.StandardButton.Yes:
+                self._pending_site_urls.extend(waiting)
+                self.open_site_login(site)
+        return planned
+
+    def open_site_login(self, site: site_login.SiteInfo, start_url: str = "") -> None:
+        """사이트 로그인·영상 고르기 창. QtWebEngine은 무거우므로 처음 열 때 import한다."""
+        dialog = self._site_dialog
+        if dialog is not None and shiboken6.isValid(dialog):
+            if dialog.isVisible():
+                if start_url:
+                    dialog.view.load(QUrl(start_url))
+            else:
+                # 방금 닫혀 로그인을 저장하는 중 (프로필을 해제해야 다시 열 수 있다)
+                QMessageBox.information(self, site.name, "로그인을 저장하는 중입니다. 잠시 뒤 다시 열어 주세요.")
+                return
+        else:
+            try:
+                from vcam.ui.site_login_dialog import SiteLoginDialog
+            except ImportError as exc:
+                log.warning("사이트 로그인 창을 열 수 없음: %s", exc)
+                QMessageBox.warning(self, site.name, f"내장 브라우저(QtWebEngine)가 없어 로그인 창을 열 수 없습니다. ({exc})")
+                return
+            # 부모를 두지 않는다: 내려받기 창이 먼저 닫혀도 로그인 창은 쿠키를 다 저장한 뒤 스스로 사라진다
+            dialog = SiteLoginDialog(site, self.p, start_url)
+            dialog.setWindowIcon(self.windowIcon())
+            dialog.session_finished.connect(self._on_site_session_finished)
+            dialog.destroyed.connect(lambda *_: setattr(self, "_site_dialog", None))
+            self._site_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    @Slot(bool, object)
+    def _on_site_session_finished(self, logged_in: bool, urls) -> None:
+        """로그인 창을 닫아 쿠키를 저장한 뒤: 담은 영상과 로그인을 기다리던 주소를 받기 시작한다."""
+        self._update_site_widgets()
+        waiting, self._pending_site_urls = self._pending_site_urls, []
+        todo = list(dict.fromkeys([*waiting, *(urls or [])]))
+        if not todo:
+            return
+        if not logged_in:
+            self._append_log(f"샤오홍슈에 로그인하지 않아 주소 {len(todo)}개를 받지 않았습니다. 샤오홍슈 창에서 로그인한 뒤 다시 담아 주세요.")
+            return
+        self._append_log(f"샤오홍슈 로그인 저장 — 영상 {len(todo)}개를 받기 시작합니다.")
+        self.add_urls(todo)
 
     # ── 목록 갱신 ──────────────────────────────────────────────────────────
     def _id_of(self, row: QTreeWidgetItem | None) -> int:
@@ -600,4 +711,6 @@ class DownloadDialog(QDialog):
                 return
             self.queue.cancel_all()
         self.queue.shutdown(timeout=5.0)
+        if self._site_dialog is not None and shiboken6.isValid(self._site_dialog):
+            self._site_dialog.close()
         super().closeEvent(event)

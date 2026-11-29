@@ -71,6 +71,7 @@ class _Bridge(QObject):
 
 class SubtitleDialog(QDialog):
     settings_changed = Signal(dict)  # 저장할 Settings 필드 변경분
+    job_finished = Signal()  # 한 번의 자막 작업(파일 여러 개)이 끝남 — 성공·실패·취소 모두
 
     def __init__(
         self,
@@ -460,6 +461,7 @@ class SubtitleDialog(QDialog):
         else:
             self.status.setText("실패했습니다. 아래 기록을 확인해 주세요.")
         self.progress.setValue(1000 if not self._cancel.is_set() else self.progress.value())
+        self.job_finished.emit()
 
     # ── 결과 ──────────────────────────────────────────────────────────────
     def _result_files(self) -> list[Path]:

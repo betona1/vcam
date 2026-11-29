@@ -6,6 +6,7 @@ vCAM은 아래 오픈 소스 구성 요소를 **의존성으로 사용**합니�
 | 구성 요소 | 용도 | 라이선스 |
 | --- | --- | --- |
 | [PySide6 / Qt 6](https://www.qt.io/qt-for-python) | GUI | LGPL-3.0 (동적 링크) |
+| [Qt WebEngine](https://doc.qt.io/qt-6/qtwebengine-index.html) (PySide6-Addons, Chromium 포함) | 샤오홍슈 등 사이트 로그인 창 | LGPL-3.0 (동적 링크). 동봉 Chromium의 구성 요소별 라이선스는 Qt WebEngine 라이선스 문서를 따름 |
 | [NumPy](https://numpy.org/) | 프레임 버퍼 | BSD-3-Clause |
 | [python-mss](https://github.com/BoboTiG/python-mss) | GDI 화면 캡처 | MIT |
 | [DXcam](https://github.com/ra1nty/DXcam) | DXGI 화면 캡처 | MIT |

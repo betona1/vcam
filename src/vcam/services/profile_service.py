@@ -38,6 +38,12 @@ class Settings:
     last_region: tuple[int, int, int, int] | None = None
     system_audio_device: str = ""  # 빈 문자열 = 기본 출력 장치
     mic_device: str = ""  # 빈 문자열 = 기본 마이크
+    # 녹화 시작 전에 '띵띵' 소리를 내보내고 들리는지 묻는다(출력 장치가 여럿인 PC에서 엉뚱한 장치를 녹음하는 일을 막는다)
+    sound_check_before_recording: bool = True
+    # 녹화 목록이 보여 주는 폴더. library_remember가 켜져 있으면 다음 실행에도 이 폴더를 연다(꺼져 있으면 작업 폴더)
+    library_dir: str = ""
+    library_remember: bool = False
+    library_recent_dirs: tuple[str, ...] = ()  # 최근에 본 폴더(최신 순) — 폴더 표시줄의 빠른 이동 목록
     editor_same_folder: bool = True  # 편집기: 결과를 원본과 같은 폴더에 저장. 끄면 output_dir 사용
     # 자막 만들기(SRT) 마지막 선택값
     subtitle_language: str = "auto"
@@ -103,7 +109,7 @@ def _from_dict(data: dict[str, Any]) -> Settings:
     )
     if values.get("last_region") is not None:
         values["last_region"] = tuple(int(v) for v in values["last_region"])
-    for key in ("subtitle_targets", "download_subtitle_langs"):
+    for key in ("subtitle_targets", "download_subtitle_langs", "library_recent_dirs"):
         if key in values:
             values[key] = tuple(str(v) for v in (values[key] or ()))
     return Settings(**values)

@@ -32,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("vaveling.vcam")
 
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    # 사이트 로그인 창(QtWebEngine)은 나중에 열리므로, 앱을 만들기 전에 OpenGL 컨텍스트 공유를 켜 둔다.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("vCAM")
     app.setApplicationDisplayName("vCAM")

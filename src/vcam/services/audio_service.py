@@ -67,6 +67,17 @@ class AudioService:
                 worker.start()
                 self._workers[kind] = (device, worker)
 
+    def switch_device(self, kind: AudioKind, device_id: str) -> bool:
+        """녹화 중에도 끊김 없이 다른 장치로 바꾼다(기록기는 그대로). 작업 스레드가 없으면 False."""
+        entry = self._workers.get(kind)
+        if entry is None:
+            return False
+        worker = entry[1]
+        worker.retarget(lambda k=kind, d=device_id: self._factory(k, d))
+        self._workers[kind] = (device_id, worker)
+        log.info("%s 녹음 장치를 바꿉니다: %s", kind, device_id or "기본 장치")
+        return True
+
     def worker(self, kind: AudioKind) -> AudioWorker | None:
         entry = self._workers.get(kind)
         return entry[1] if entry else None

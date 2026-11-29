@@ -157,6 +157,11 @@ class WasapiSource:
             raise AudioError(f"오디오 장치 오류: {exc}") from exc
         return np.asarray(data, dtype=np.float32).reshape(-1, self.channels)
 
+    @property
+    def opened_id(self) -> str:
+        """지금 열린 장치의 실제 ID. 기본 장치를 따르는 중이어도 그 장치의 ID다."""
+        return self._opened_id
+
     def close(self) -> None:
         if self._ctx is not None:
             try:

@@ -50,6 +50,8 @@ class AudioWorker:
         self.muted = False
         self.device_name = ""
         self.device_changes = 0  # 기본 장치를 따라 다시 연 횟수(진단·테스트용)
+        self.device_id = ""  # 지금 열린 장치의 실제 ID(기본 장치를 따를 때도 그 장치의 ID)
+        self._retarget = False
         self.samplerate = 0
         self.channels = 0
         self._opened = threading.Event()
@@ -75,6 +77,12 @@ class AudioWorker:
     def error(self) -> str:
         return self._error
 
+    def retarget(self, factory: SourceFactory) -> None:
+        """다른 장치로 바꿔 연다. 녹화 중이어도 기록기는 그대로 붙어 있고, 바꾸는 사이 빈 구간은 무음으로 채운다."""
+        with self._lock:
+            self._factory = factory
+            self._retarget = True
+
     def attach(self, sink: AlignedPcmWriter) -> None:
         with self._lock:
             self._sink = sink
@@ -98,7 +106,9 @@ class AudioWorker:
     def _run_inner(self) -> None:
         attempts = 0
         while not self._stop.is_set():
-            source = self._factory()
+            with self._lock:
+                source = self._factory()
+                self._retarget = False
             # 형식은 장치를 열기 전에도 정해져 있다: 장치가 없는 채 녹화를 시작해도 트랙을 만들어 둘 수 있다
             self.samplerate, self.channels = source.samplerate, source.channels
             try:
@@ -120,6 +130,7 @@ class AudioWorker:
                 log.info("%s 오디오 장치가 돌아와 다시 열었습니다", self.kind)
                 attempts = 0
             self.device_name = source.device_name
+            self.device_id = getattr(source, "opened_id", "")
             self.samplerate, self.channels = source.samplerate, source.channels
             self._status = WorkerStatus.OK
             self._error = ""
@@ -153,6 +164,8 @@ class AudioWorker:
 
     def _pump(self, source: AudioSource) -> None:
         while not self._stop.is_set():
+            if self._retarget:
+                raise AudioDeviceChanged("다른 장치로 바꿉니다")
             block = source.read()
             if self.muted:
                 block = block * 0.0
