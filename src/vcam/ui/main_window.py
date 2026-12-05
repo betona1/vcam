@@ -57,6 +57,7 @@ from vcam.encoding.encoder_probe import select_encoder
 from vcam.encoding.ffmpeg import find_ffmpeg
 from vcam.platform.windows.dpi import ScreenMapper
 from vcam.platform.windows.hotkeys import HotkeyManager
+from vcam.services.media_library import FolderScan, scan_subtitle_sources
 from vcam.services.profile_service import ProfileService, Settings
 from vcam.services.recording_controller import (
     AUTO_STOP_NOTE,
@@ -133,6 +134,7 @@ STATE_TEXT = {
 class _Bridge(QObject):
     encoder_selected = Signal(str)
     devices_loaded = Signal(object)  # (speakers, mics) 또는 오류 문자열
+    folder_scanned = Signal(object, object)  # (폴더, FolderScan 또는 오류 문자열)
 
 
 class MainWindow(QMainWindow):
@@ -208,6 +210,7 @@ class MainWindow(QMainWindow):
         self._bridge = _Bridge(self)
         self._bridge.encoder_selected.connect(self._on_encoder_selected)
         self._bridge.devices_loaded.connect(self._on_devices_loaded)
+        self._bridge.folder_scanned.connect(self._on_subtitle_folder_scanned)
         self._meter_timer = QTimer(self, interval=66)
         self._meter_timer.timeout.connect(self._update_meters)
         self._meter_timer.start()
@@ -284,6 +287,8 @@ class MainWindow(QMainWindow):
         act_edit.setShortcut("Ctrl+E")
         act_sub = self._action(m_tools, "자막 만들기 (SRT)…", lambda: self.open_subtitles(), "subtitles", "Ctrl+T")
         act_sub.setShortcut("Ctrl+T")
+        act_sub_dir = self._action(m_tools, "폴더의 영상 모두 자막 만들기…", self.open_subtitles_folder, "folder", "Ctrl+Shift+T")
+        act_sub_dir.setShortcut("Ctrl+Shift+T")
         act_dl = self._action(m_tools, "인터넷 영상 내려받기 (YouTube·TikTok·Instagram 등)…", lambda: self.open_downloads(), "download", "Ctrl+D")
         act_dl.setShortcut("Ctrl+D")
         m_tools.addSeparator()
@@ -1391,6 +1396,45 @@ class MainWindow(QMainWindow):
             self.editor.open_files([p for p in paths if p])
 
     # ── 자막 ───────────────────────────────────────────────────────────────
+    def open_subtitles_folder(self) -> None:
+        """폴더(하위 폴더 포함)의 영상·소리 파일을 찾아 자막 창에 한꺼번에 넣는다. 찾기는 작업 스레드에서 한다."""
+        folder = QFileDialog.getExistingDirectory(self, "자막을 만들 영상이 있는 폴더 선택", str(self.library_dir))
+        if not folder:
+            return
+        path = Path(folder)
+        self.statusBar().showMessage(f"'{path.name or folder}' 폴더에서 영상을 찾는 중…")
+        bridge = self._bridge
+
+        def work() -> None:
+            try:
+                result = scan_subtitle_sources(path)
+            except OSError as exc:
+                result = str(exc)
+            try:
+                bridge.folder_scanned.emit(path, result)
+            except RuntimeError:  # 찾는 사이 창이 닫혔다
+                log.debug("폴더 찾기 결과를 받을 창이 이미 닫혔습니다")
+
+        threading.Thread(target=work, name="vcam-subtitle-scan", daemon=True).start()
+
+    @Slot(object, object)
+    def _on_subtitle_folder_scanned(self, folder: Path, result) -> None:
+        self.statusBar().clearMessage()
+        title = "폴더 자막 만들기"
+        if isinstance(result, str):
+            QMessageBox.warning(self, title, f"폴더를 읽지 못했습니다.\n{result}")
+            return
+        if not result.files:
+            QMessageBox.information(self, title, f"'{folder}' 안에 자막을 만들 영상·소리 파일이 없습니다.\n(하위 폴더까지 찾았습니다)")
+            return
+        files = choose_subtitle_targets(self, result)
+        if not files:
+            self.statusBar().showMessage("자막 만들기를 취소했습니다.", 4000)
+            return
+        if result.truncated:
+            self.statusBar().showMessage(f"파일이 너무 많아 처음 {len(result.files)}개까지만 넣었습니다.", 10000)
+        self.open_subtitles(list(files))
+
     def open_subtitles(self, paths: list[Path | None] | None = None) -> None:
         """저장한 영상에서 SRT 자막을 만든다. 파일을 넘기지 않으면 고르는 창을 띄운다."""
         files = [p for p in (paths or []) if p]
@@ -1587,3 +1631,27 @@ class MainWindow(QMainWindow):
             except Exception as exc:  # noqa: BLE001 - 업데이트 실패가 종료를 막지 않게 한다
                 log.error("업데이트 적용 실패: %s", exc)
         event.accept()
+
+
+def choose_subtitle_targets(parent: QWidget, scan: FolderScan) -> tuple[Path, ...]:
+    """자막이 이미 있는 파일이 섞여 있으면 건너뛸지 묻는다. 취소하면 빈 튜플."""
+    total, existing = len(scan.files), len(scan.with_subtitles)
+    if existing == 0:
+        return scan.files
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("폴더 자막 만들기")
+    missing = total - existing
+    box.setText(f"영상·소리 파일 {total}개 중 {existing}개는 이미 자막(.srt)이 있습니다.")
+    box.setInformativeText("다시 만들어도 기존 자막은 덮어쓰지 않고 '이름 (2).srt'로 저장합니다.")
+    only_missing = box.addButton(f"자막 없는 {missing}개만", QMessageBox.ButtonRole.AcceptRole) if missing else None
+    everything = box.addButton(f"모두 {total}개", QMessageBox.ButtonRole.AcceptRole)
+    box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(only_missing or everything)
+    box.exec()
+    clicked = box.clickedButton()
+    if only_missing is not None and clicked is only_missing:
+        return scan.without_subtitles
+    if clicked is everything:
+        return scan.files
+    return ()

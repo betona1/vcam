@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov"}
 AUDIO_SUFFIXES = {".mp3", ".m4a"}  # 인터넷 영상에서 소리만 내려받은 파일
 LIBRARY_SUFFIXES = VIDEO_SUFFIXES | AUDIO_SUFFIXES
+# 폴더째 자막 만들 때 찾는 파일(FFmpeg가 소리를 읽을 수 있는 흔한 형식)
+SUBTITLE_SOURCE_SUFFIXES = LIBRARY_SUFFIXES | {".avi", ".m4v", ".ts", ".wav", ".flac", ".ogg", ".opus"}
+FOLDER_SCAN_LIMIT = 1000  # 드라이브 전체를 고른 실수로 끝없이 찾지 않게
 _LANG_SRT = re.compile(r"[a-z]{2,3}(?:-[a-z]{2,4})?(?: \(\d+\))?\.srt")  # ko.srt, zh-hans.srt, ko (2).srt
 
 
@@ -53,6 +56,59 @@ def has_subtitle(path: Path, names: set[str]) -> bool:
     """`영상이름.<언어>.srt` (또는 `영상이름.srt`)가 같은 폴더에 있는지."""
     stem = path.stem.lower()
     return any(n == f"{stem}.srt" or (n.startswith(f"{stem}.") and _LANG_SRT.fullmatch(n[len(stem) + 1 :])) for n in names)
+
+
+def natural_key(path: Path) -> tuple:
+    """`2화`가 `14화`보다 먼저 오도록 숫자는 숫자로 비교한다."""
+    parts = re.split(r"(\d+)", str(path).lower())
+    return tuple((0, int(t), "") if t.isdigit() else (1, 0, t) for t in parts)
+
+
+@dataclass(frozen=True)
+class FolderScan:
+    files: tuple[Path, ...]  # 자막을 만들 수 있는 파일 전부(이름 순)
+    with_subtitles: frozenset[Path]  # 그중 자막(.srt)이 이미 있는 파일
+    truncated: bool  # FOLDER_SCAN_LIMIT에서 찾기를 멈췄다
+
+    @property
+    def without_subtitles(self) -> tuple[Path, ...]:
+        return tuple(p for p in self.files if p not in self.with_subtitles)
+
+
+def scan_subtitle_sources(folder: Path, recursive: bool = True, limit: int = FOLDER_SCAN_LIMIT) -> FolderScan:
+    """폴더(와 하위 폴더) 안의 영상·소리 파일을 찾는다. 숨김 파일과 vCAM 임시 파일(.partial)은 뺀다.
+    작업 스레드에서 부른다(네트워크 드라이브는 느릴 수 있다)."""
+    found: list[Path] = []
+    with_subs: set[Path] = set()
+    truncated = False
+    pending = [Path(folder)]
+    while pending and not truncated:
+        directory = pending.pop()
+        try:
+            entries = sorted(directory.iterdir(), key=natural_key)
+        except OSError as exc:
+            log.warning("폴더를 읽지 못했습니다: %s (%s)", directory.name, exc)
+            continue
+        names = {e.name.lower() for e in entries if e.suffix.lower() == ".srt"}
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                is_dir = entry.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                if recursive:
+                    pending.append(entry)
+            elif entry.suffix.lower() in SUBTITLE_SOURCE_SUFFIXES:
+                if len(found) >= limit:
+                    truncated = True
+                    break
+                found.append(entry)
+                if has_subtitle(entry, names):
+                    with_subs.add(entry)
+    found.sort(key=natural_key)
+    return FolderScan(tuple(found), frozenset(with_subs), truncated)
 
 
 def thumbnail_for(ffmpeg: FfmpegPaths, path: Path, media: MediaInfo | None) -> Path | None:
