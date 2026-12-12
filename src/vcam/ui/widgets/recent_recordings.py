@@ -194,6 +194,7 @@ class RecentRecordings(QListWidget):
     def _set_text(row: QListWidgetItem, path: Path, detail: str) -> None:
         mark = "  ·  자막 있음" if row.data(SUBTITLE_ROLE) else ""
         row.setText(f"{path.name}\n{detail}{mark}")
+        row.setToolTip("두 번 클릭하면 재생합니다 · 오른쪽 클릭: 폴더에서 보기·편집·자막")
 
     # ── 선택(체크) ────────────────────────────────────────────────────────
     def _on_item_changed(self, _item: QListWidgetItem) -> None:
@@ -251,10 +252,25 @@ class RecentRecordings(QListWidget):
         item = self.currentItem()
         return Path(item.data(PATH_ROLE)) if item else None
 
-    def play(self, item: QListWidgetItem | None = None) -> None:
+    def play(self, item: QListWidgetItem | None = None) -> bool:
+        """Windows 기본 플레이어로 연다. 실패하면 조용히 넘어가지 않고 이유를 알린다."""
         item = item or self.currentItem()
-        if item:
-            os.startfile(item.data(PATH_ROLE))  # noqa: S606
+        if item is None:
+            return False
+        path = Path(item.data(PATH_ROLE))
+        try:
+            os.startfile(path)  # noqa: S606
+        except OSError as exc:
+            log.warning("재생 실패: %s (%s)", path.name, exc)
+            QMessageBox.warning(
+                self, "재생할 수 없습니다",
+                f"'{path.name}'을(를) 열지 못했습니다.\n{exc.strerror or exc}\n\n"
+                "파일이 옮겨졌거나, MP4를 열 기본 플레이어가 없을 수 있습니다. "
+                "탐색기에서 파일을 오른쪽 클릭 → 연결 프로그램에서 플레이어를 골라 주세요.",
+            )  # fmt: skip
+            return False
+        log.info("재생: %s", path.name)
+        return True
 
     def _context_menu(self, pos) -> None:
         item = self.itemAt(pos)
@@ -317,6 +333,12 @@ class SelectionBar(QWidget):
         self.no_srt_btn.setToolTip("아직 자막(.srt)이 없는 파일만 체크합니다")
         self.no_srt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.no_srt_btn.clicked.connect(recordings.check_without_subtitles)
+        self.play_btn = QPushButton("재생")
+        self.play_btn.setToolTip("목록에서 고른 파일을 재생합니다 (파일을 두 번 클릭해도 됩니다)")
+        self.play_btn.setAccessibleName("고른 파일 재생")
+        self.play_btn.clicked.connect(lambda: recordings.play())
+        recordings.currentItemChanged.connect(lambda cur, _prev: self.play_btn.setEnabled(cur is not None))
+        self.play_btn.setEnabled(False)
         self.subs_btn = QPushButton()
         self.subs_btn.setProperty("role", "primary")
         self.subs_btn.setAccessibleName("체크한 파일 자막 한꺼번에 만들기")
@@ -325,6 +347,7 @@ class SelectionBar(QWidget):
         row.addWidget(self.count_label)
         row.addWidget(self.no_srt_btn)
         row.addStretch(1)
+        row.addWidget(self.play_btn)
         row.addWidget(self.subs_btn)
         recordings.checked_changed.connect(self._update)
         recordings.count_changed.connect(lambda _n: self._update(recordings.checked_count))
@@ -334,6 +357,7 @@ class SelectionBar(QWidget):
     def set_palette(self, p: Palette) -> None:
         self.p = p
         self.subs_btn.setIcon(icons.icon("subtitles", p.accent_text, disabled_color=p.muted))
+        self.play_btn.setIcon(icons.icon("play", p.text, disabled_color=p.muted))
 
     def _on_all_clicked(self) -> None:
         total = self.list.count()

@@ -148,3 +148,38 @@ def test_viewing_work_folder_follows_output_dir_change(make_window, tmp_path):
     w = make_window(Settings(output_dir=str(out)), ProfileService(tmp_path / "settings.json"))
     w._save_settings(replace(w.settings, output_dir=str(new_out)))
     assert w.library_dir == new_out
+
+
+def test_play_button_plays_selected_file(qtbot, palette, monkeypatch):
+    """2026-12-12: 목록에서 한 번 눌러도 아무 반응이 없었다(재생은 두 번 클릭만). 재생 버튼을 둔다."""
+    from vcam.ui.widgets import recent_recordings as rr
+
+    opened = []
+    monkeypatch.setattr(rr.os, "startfile", lambda p: opened.append(Path(p)), raising=False)
+    lst = RecentRecordings(palette)
+    qtbot.addWidget(lst)
+    bar = SelectionBar(lst, palette)
+    qtbot.addWidget(bar)
+    _fill(lst, ["C:/v/a.mp4", "C:/v/b.mp4"])
+    assert not bar.play_btn.isEnabled()
+    lst.setCurrentRow(1)
+    assert bar.play_btn.isEnabled()
+    bar.play_btn.click()
+    assert opened == [Path("C:/v/b.mp4")]
+    assert "두 번 클릭" in lst.item(0).toolTip()
+
+
+def test_play_failure_is_reported_not_silent(qtbot, palette, monkeypatch):
+    from vcam.ui.widgets import recent_recordings as rr
+
+    def fail(_p):
+        raise OSError(2, "지정된 파일을 찾을 수 없습니다")
+
+    warned = []
+    monkeypatch.setattr(rr.os, "startfile", fail, raising=False)
+    monkeypatch.setattr(rr.QMessageBox, "warning", lambda *a, **_k: warned.append(a[1]))
+    lst = RecentRecordings(palette)
+    qtbot.addWidget(lst)
+    _fill(lst, ["C:/v/a.mp4"])
+    assert lst.play(lst.item(0)) is False
+    assert warned == ["재생할 수 없습니다"]
