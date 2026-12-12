@@ -57,7 +57,7 @@ from vcam.encoding.encoder_probe import select_encoder
 from vcam.encoding.ffmpeg import find_ffmpeg
 from vcam.platform.windows.dpi import ScreenMapper
 from vcam.platform.windows.hotkeys import HotkeyManager
-from vcam.services.media_library import FolderScan, scan_subtitle_sources
+from vcam.services.media_library import scan_subtitle_sources
 from vcam.services.profile_service import ProfileService, Settings
 from vcam.services.recording_controller import (
     AUTO_STOP_NOTE,
@@ -83,6 +83,7 @@ from vcam.ui.download_dialog import DownloadDialog
 from vcam.ui.editor.editor_window import EditorWindow
 from vcam.ui.sound_check_dialog import SoundCheckDialog
 from vcam.ui.subtitle_dialog import SubtitleDialog
+from vcam.ui.subtitle_folder_dialog import choose_subtitle_targets
 from vcam.ui.theme import apply_theme
 from vcam.ui.tokens import Palette
 from vcam.ui.updater import PreparedUpdate, Updater
@@ -159,6 +160,7 @@ class MainWindow(QMainWindow):
         # 녹화 목록이 보여 주는 폴더. '위치 기억'을 켜 둔 폴더가 있으면 그 폴더, 아니면 작업 폴더
         remembered = Path(self.settings.library_dir) if self.settings.library_remember and self.settings.library_dir else None
         self.library_dir = remembered if remembered is not None and remembered.is_dir() else Path(self.settings.output_dir)
+        self._prev_state: RecordingState | None = None
         self._deferred_update: tuple[object, bool] | None = None  # 녹화 중에 찾은 새 버전 — 녹화가 끝나면 묻는다
         self._subtitle_cache = EngineCache()  # Whisper 모델은 앱이 켜져 있는 동안 한 번만 불러온다
         self._screens_dirty = False
@@ -482,6 +484,14 @@ class MainWindow(QMainWindow):
             lambda on: self._save_settings(replace(self.settings, minimize_on_record=on))
         )
         info.addWidget(self.minimize_check)
+        self.bar_check = QCheckBox("녹화 중 화면에 녹화 아이콘 띄우기")
+        self.bar_check.setToolTip(
+            "녹화하는 동안 화면 위에 작은 동그라미(녹화 아이콘)를 띄웁니다. 마우스를 올리면 일시정지·종료 버튼이 나옵니다.\n"
+            "끄면 아이콘이 뜨지 않습니다. 녹화는 F9 키, 작업 표시줄 알림 영역의 vCAM 아이콘, vCAM 창에서 멈출 수 있습니다."
+        )
+        self.bar_check.setChecked(self.settings.show_recording_bar)
+        self.bar_check.toggled.connect(self._on_bar_check)
+        info.addWidget(self.bar_check)
         self.sound_check_check = QCheckBox("녹화 전에 띵띵 소리로 소리 장치 확인")
         self.sound_check_check.setToolTip(
             "녹화를 시작하기 전에 시스템 소리 장치로 '띵띵' 소리를 내보내고 들리는지 묻습니다.\n"
@@ -536,7 +546,7 @@ class MainWindow(QMainWindow):
         rh.addWidget(all_btn)
         recent_layout.addLayout(rh)
         self.folder_bar = FolderBar(self.p)
-        self.folder_bar.folder_chosen.connect(self.set_library_dir)
+        self.folder_bar.folder_chosen.connect(self._on_library_folder_chosen)
         self.folder_bar.home_requested.connect(lambda: self.set_library_dir(self.settings.output_dir))
         self.folder_bar.remember_toggled.connect(self._on_library_remember)
         recent_layout.addWidget(self.folder_bar)
@@ -952,6 +962,7 @@ class MainWindow(QMainWindow):
         for check, value in (
             (self.auto_stop_check, settings.auto_stop_idle),
             (self.minimize_check, settings.minimize_on_record),
+            (self.bar_check, settings.show_recording_bar),
             (self.sound_check_check, settings.sound_check_before_recording),
         ):
             if check.isChecked() != value:
@@ -959,7 +970,7 @@ class MainWindow(QMainWindow):
                 check.setChecked(value)
                 check.blockSignals(False)
         if self.editor is not None:
-            self.editor.set_output_dir(settings.output_dir)
+            self.editor.set_output_dir(settings.editor_output_dir or settings.output_dir)
             self.editor.set_same_folder(settings.editor_same_folder)
         if self.download_dialog is not None:
             self.download_dialog.set_output_dir(settings.output_dir)
@@ -967,10 +978,9 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_editor_output_dir(self, path: str) -> None:
-        """편집기에서 고른 저장 폴더는 작업 폴더와 같은 설정이다."""
-        if path != self.settings.output_dir:
-            self._save_settings(replace(self.settings, output_dir=path))
-            self.refresh_recent()
+        """편집기에서 고른 폴더는 편집 결과에만 쓴다. 녹화 저장 폴더(작업 폴더)는 몰래 바꾸지 않는다."""
+        if path != (self.settings.editor_output_dir or self.settings.output_dir):
+            self._save_settings(replace(self.settings, editor_output_dir=path))
 
     @Slot(bool)
     def _on_editor_same_folder(self, on: bool) -> None:
@@ -1030,6 +1040,20 @@ class MainWindow(QMainWindow):
             changes["library_dir"] = str(path)  # 기억 중이면 바꾼 폴더를 기억한다
         self._save_settings(replace(s, **changes))
         self.refresh_recent()
+
+    @Slot(str)
+    def _on_library_folder_chosen(self, folder: str) -> None:
+        """사용자가 녹화 목록 폴더를 골랐다: 목록을 바꾸고, 저장 폴더와 다르면 새 녹화도 거기에 저장할지 묻는다."""
+        self.set_library_dir(folder)
+        path = Path(folder)
+        if not path.is_dir() or _same_dir(path, self.settings.output_dir):
+            return
+        if self.controller.is_busy:
+            self.statusBar().showMessage(f"목록만 바꿨습니다. 지금 녹화는 그대로 '{self.settings.output_dir}'에 저장됩니다.", 8000)
+            return
+        if ask_save_here(self, path, self.settings.output_dir):
+            self._save_settings(replace(self.settings, output_dir=str(path)))
+            self.statusBar().showMessage(f"이제 새 녹화를 이 폴더에 저장합니다: {path}", 8000)
 
     @Slot(bool)
     def _on_library_remember(self, on: bool) -> None:
@@ -1131,6 +1155,16 @@ class MainWindow(QMainWindow):
             return None
         return self.mapper.rect_to_logical(src.rect)[1]
 
+    @Slot(bool)
+    def _on_bar_check(self, on: bool) -> None:
+        self._save_settings(replace(self.settings, show_recording_bar=on))
+        if not on:
+            self.bar.hide()
+        elif self.controller.state in (RecordingState.RECORDING, RecordingState.PAUSED):
+            area = self._capture_area_logical()
+            if area is not None:
+                self.bar.show_near(area)
+
     @Slot(object)
     def _on_state(self, state: RecordingState) -> None:
         self._update_state_widgets(state)
@@ -1143,8 +1177,11 @@ class MainWindow(QMainWindow):
         recording = state in (RecordingState.RECORDING, RecordingState.PAUSED)
         if state is not RecordingState.COUNTDOWN:
             self.countdown.hide()
+        elif self._prev_state is not RecordingState.COUNTDOWN:
+            self.statusBar().showMessage(f"저장 위치: {self.settings.output_dir}", 15000)
+        self._prev_state = state
         if recording:
-            if area is not None and not self.bar.isVisible():
+            if area is not None and self.settings.show_recording_bar and not self.bar.isVisible():
                 self.bar.show_near(area)
             self.bar.set_paused(state is RecordingState.PAUSED)
             self.bar.set_mic(self.settings.profile.microphone_enabled, self.controller.audio.mic_muted)
@@ -1385,7 +1422,7 @@ class MainWindow(QMainWindow):
         if self.editor is None:
             self.editor = EditorWindow(self.p, lambda: find_ffmpeg(self.settings.ffmpeg_path))
             self.editor.setWindowIcon(self.windowIcon())
-            self.editor.set_output_dir(self.settings.output_dir)
+            self.editor.set_output_dir(self.settings.editor_output_dir or self.settings.output_dir)
             self.editor.set_same_folder(self.settings.editor_same_folder)
             self.editor.output_dir_changed.connect(self._on_editor_output_dir)
             self.editor.same_folder_changed.connect(self._on_editor_same_folder)
@@ -1425,7 +1462,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, title, f"폴더를 읽지 못했습니다.\n{result}")
             return
         if not result.files:
-            QMessageBox.information(self, title, f"'{folder}' 안에 자막을 만들 영상·소리 파일이 없습니다.\n(하위 폴더까지 찾았습니다)")
+            QMessageBox.information(self, title, f"'{folder}' 안에 자막을 만들 영상·소리 파일이 없습니다.\n(하위 폴더까지 찾아봤습니다)")
             return
         files = choose_subtitle_targets(self, result)
         if not files:
@@ -1633,25 +1670,15 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
-def choose_subtitle_targets(parent: QWidget, scan: FolderScan) -> tuple[Path, ...]:
-    """자막이 이미 있는 파일이 섞여 있으면 건너뛸지 묻는다. 취소하면 빈 튜플."""
-    total, existing = len(scan.files), len(scan.with_subtitles)
-    if existing == 0:
-        return scan.files
+def ask_save_here(parent: QWidget, folder: Path, current: str) -> bool:
+    """녹화 목록 폴더를 바꿨을 때 새 녹화도 그 폴더에 저장할지 묻는다."""
     box = QMessageBox(parent)
     box.setIcon(QMessageBox.Icon.Question)
-    box.setWindowTitle("폴더 자막 만들기")
-    missing = total - existing
-    box.setText(f"영상·소리 파일 {total}개 중 {existing}개는 이미 자막(.srt)이 있습니다.")
-    box.setInformativeText("다시 만들어도 기존 자막은 덮어쓰지 않고 '이름 (2).srt'로 저장합니다.")
-    only_missing = box.addButton(f"자막 없는 {missing}개만", QMessageBox.ButtonRole.AcceptRole) if missing else None
-    everything = box.addButton(f"모두 {total}개", QMessageBox.ButtonRole.AcceptRole)
-    box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(only_missing or everything)
+    box.setWindowTitle("저장 폴더")
+    box.setText(f"새 녹화도 이 폴더에 저장할까요?\n{folder}")
+    box.setInformativeText(f"지금 저장 폴더(작업 폴더): {current}\n아니요를 누르면 목록만 이 폴더를 보여 줍니다.")
+    yes = box.addButton("예, 여기에 저장", QMessageBox.ButtonRole.YesRole)
+    box.addButton("아니요, 목록만", QMessageBox.ButtonRole.NoRole)
+    box.setDefaultButton(yes)
     box.exec()
-    clicked = box.clickedButton()
-    if only_missing is not None and clicked is only_missing:
-        return scan.without_subtitles
-    if clicked is everything:
-        return scan.files
-    return ()
+    return box.clickedButton() is yes

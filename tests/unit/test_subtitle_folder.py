@@ -3,10 +3,11 @@
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QDialog
 
 from vcam.services.media_library import FolderScan, scan_subtitle_sources
-from vcam.ui import main_window as mw
+from vcam.ui import subtitle_folder_dialog as sfd
+from vcam.ui.subtitle_dialog import format_took
 
 
 def touch(path: Path) -> Path:
@@ -27,7 +28,7 @@ def test_scan_finds_media_recursively_in_episode_order(tmp_path):
     assert order.index(ep2) < order.index(ep14), "2화가 14화보다 먼저"
     assert set(scan.files) == {ep2, ep14, nested, audio}
     assert scan.with_subtitles == {ep2}
-    assert scan.without_subtitles == tuple(p for p in scan.files if p != ep2)
+    assert scan.in_subfolders() == (nested,)
     assert not scan.truncated
 
 
@@ -44,23 +45,44 @@ def test_missing_folder_gives_empty_result(tmp_path):
     assert scan_subtitle_sources(tmp_path / "없음").files == ()
 
 
-@pytest.mark.parametrize(("pick", "expected"), [(0, "missing"), (1, "all"), (2, "none")])
-def test_choose_targets_when_some_have_subtitles(qtbot, monkeypatch, tmp_path, pick, expected):
-    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
-    scan = FolderScan((a, b), frozenset({a}), False)
-
-    def fake_exec(box):
-        ordered = [btn for btn in box.buttons() if box.buttonRole(btn) == QMessageBox.ButtonRole.AcceptRole]
-        ordered += [btn for btn in box.buttons() if box.buttonRole(btn) == QMessageBox.ButtonRole.RejectRole]
-        ordered[pick].click()
-        return 0
-
-    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
-    result = mw.choose_subtitle_targets(None, scan)
-    assert result == {"missing": (b,), "all": (a, b), "none": ()}[expected]
+@pytest.fixture
+def scan(tmp_path):
+    done, todo, deep_done, deep_todo = (tmp_path / "a.mp4", tmp_path / "b.mp4",
+                                        tmp_path / "s" / "c.mp4", tmp_path / "s" / "d.mp4")  # fmt: skip
+    return FolderScan((done, todo, deep_done, deep_todo), frozenset({done, deep_done}), False, tmp_path)
 
 
-def test_no_question_when_nothing_has_subtitles(tmp_path, monkeypatch):
-    monkeypatch.setattr(QMessageBox, "exec", lambda _box: pytest.fail("묻지 않아야 한다"))
-    scan = FolderScan((tmp_path / "a.mp4",), frozenset(), False)
-    assert mw.choose_subtitle_targets(None, scan) == scan.files
+@pytest.mark.parametrize(
+    ("subfolders", "skip", "expected"),
+    [(True, True, ("b", "d")), (False, True, ("b",)), (True, False, ("a", "b", "c", "d")), (False, False, ("a", "b"))],
+)
+def test_dialog_checkboxes_pick_files(qtbot, scan, subfolders, skip, expected):
+    dialog = sfd.SubtitleFolderDialog(scan)
+    qtbot.addWidget(dialog)
+    assert dialog.chk_subfolders.isChecked() and dialog.chk_skip.isChecked(), "기본: 하위 폴더 포함 + 이미 한 것 빼기"
+    dialog.chk_subfolders.setChecked(subfolders)
+    dialog.chk_skip.setChecked(skip)
+    assert tuple(p.stem for p in dialog.selected()) == expected
+    assert f"{len(expected)}개" in dialog.result_label.text()
+
+
+def test_ok_disabled_when_nothing_left(qtbot, tmp_path):
+    a = tmp_path / "a.mp4"
+    dialog = sfd.SubtitleFolderDialog(FolderScan((a,), frozenset({a}), False, tmp_path))
+    qtbot.addWidget(dialog)
+    assert not dialog.buttons.button(dialog.buttons.StandardButton.Ok).isEnabled()
+    assert dialog.chk_subfolders.isHidden(), "하위 폴더에 파일이 없으면 묻지 않는다"
+
+
+def test_choose_targets(monkeypatch, scan, tmp_path):
+    monkeypatch.setattr(sfd.SubtitleFolderDialog, "exec", lambda self: QDialog.DialogCode.Accepted)
+    assert [p.stem for p in sfd.choose_subtitle_targets(None, scan)] == ["b", "d"]
+    monkeypatch.setattr(sfd.SubtitleFolderDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
+    assert sfd.choose_subtitle_targets(None, scan) == ()
+    monkeypatch.setattr(sfd.SubtitleFolderDialog, "exec", lambda self: pytest.fail("묻지 않아야 한다"))
+    plain = FolderScan((tmp_path / "x.mp4",), frozenset(), False, tmp_path)
+    assert sfd.choose_subtitle_targets(None, plain) == plain.files
+
+
+def test_format_took():
+    assert (format_took(42), format_took(185), format_took(3720)) == ("42초", "3분 05초", "1시간 02분")

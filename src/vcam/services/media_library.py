@@ -69,10 +69,23 @@ class FolderScan:
     files: tuple[Path, ...]  # 자막을 만들 수 있는 파일 전부(이름 순)
     with_subtitles: frozenset[Path]  # 그중 자막(.srt)이 이미 있는 파일
     truncated: bool  # FOLDER_SCAN_LIMIT에서 찾기를 멈췄다
+    root: Path | None = None  # 고른 폴더(하위 폴더 파일을 가려낼 때 쓴다)
 
     @property
     def without_subtitles(self) -> tuple[Path, ...]:
         return tuple(p for p in self.files if p not in self.with_subtitles)
+
+    def in_subfolders(self) -> tuple[Path, ...]:
+        """고른 폴더 바로 아래가 아니라 하위 폴더에 있는 파일."""
+        return tuple(p for p in self.files if self.root is not None and p.parent != self.root)
+
+    def select(self, include_subfolders: bool, skip_existing: bool) -> tuple[Path, ...]:
+        """체크 상태에 맞는 대상 파일(이름 순)."""
+        nested = set(self.in_subfolders())
+        return tuple(
+            p for p in self.files
+            if (include_subfolders or p not in nested) and not (skip_existing and p in self.with_subtitles)
+        )  # fmt: skip
 
 
 def scan_subtitle_sources(folder: Path, recursive: bool = True, limit: int = FOLDER_SCAN_LIMIT) -> FolderScan:
@@ -108,7 +121,7 @@ def scan_subtitle_sources(folder: Path, recursive: bool = True, limit: int = FOL
                 if has_subtitle(entry, names):
                     with_subs.add(entry)
     found.sort(key=natural_key)
-    return FolderScan(tuple(found), frozenset(with_subs), truncated)
+    return FolderScan(tuple(found), frozenset(with_subs), truncated, Path(folder))
 
 
 def thumbnail_for(ffmpeg: FfmpegPaths, path: Path, media: MediaInfo | None) -> Path | None:

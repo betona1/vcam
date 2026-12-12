@@ -27,6 +27,7 @@ class Settings:
     countdown_s: int = 3
     minimize_on_record: bool = False  # 녹화 중 메인 창 내리기 (0.6.1부터 기본 해제, 메인 창 체크박스)
     show_guide_frame: bool = True
+    show_recording_bar: bool = True  # 녹화 중 화면 위 녹화 아이콘(컨트롤 바). 끄면 F9·트레이로만 제어
     auto_stop_idle: bool = False  # 화면이 그대로이고 소리도 없는 상태가 auto_stop_idle_s 이상 이어지면 녹화 자동 종료
     auto_stop_idle_s: int = 30
     theme: str = "system"  # system | light | dark
@@ -44,7 +45,8 @@ class Settings:
     library_dir: str = ""
     library_remember: bool = False
     library_recent_dirs: tuple[str, ...] = ()  # 최근에 본 폴더(최신 순) — 폴더 표시줄의 빠른 이동 목록
-    editor_same_folder: bool = True  # 편집기: 결과를 원본과 같은 폴더에 저장. 끄면 output_dir 사용
+    editor_same_folder: bool = True  # 편집기: 결과를 원본과 같은 폴더에 저장. 끄면 editor_output_dir
+    editor_output_dir: str = ""  # 편집 결과 저장 폴더. 비어 있으면 작업 폴더. 녹화 저장 폴더(output_dir)와는 따로다
     # 자막 만들기(SRT) 마지막 선택값
     subtitle_language: str = "auto"
     subtitle_model: str = ""  # 빈 문자열 = 받아 둔 모델 중 자동 선택

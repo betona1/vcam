@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import weakref
 from collections.abc import Callable
 from dataclasses import asdict
@@ -224,9 +225,9 @@ class SubtitleDialog(QDialog):
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(500)
-        self.log_view.setFixedHeight(110)
+        self.log_view.setMinimumHeight(160)  # 창을 키우면 기록 칸이 함께 커진다
         self.log_view.setAccessibleName("진행 기록")
-        layout.addWidget(self.log_view)
+        layout.addWidget(self.log_view, 1)
 
         # 버튼
         buttons = QHBoxLayout()
@@ -409,6 +410,8 @@ class SubtitleDialog(QDialog):
 
     @Slot(int, object)
     def _on_file_started(self, index: int, path: Path) -> None:
+        self._file_started = time.monotonic()
+        self._append_log(f"▶ [{index + 1}/{len(self.paths)}] {Path(path).name}")
         self.status.setText(f"[{index + 1}/{len(self.paths)}] {Path(path).name} — 소리 읽는 중…")
 
     @Slot(int, str, float)
@@ -427,6 +430,9 @@ class SubtitleDialog(QDialog):
     def _on_file_done(self, index: int, result: SubtitleResult) -> None:
         self._done += 1
         self._results.append(result)
+        took = time.monotonic() - getattr(self, "_file_started", time.monotonic())
+        names = ", ".join(f.name for f in result.files) or "자막 없음(말소리를 찾지 못함)"
+        self._append_log(f"✔ [{index + 1}/{len(self.paths)}] {names} · {format_took(took)}")
         self.progress.setValue(int(self._done / max(len(self.paths), 1) * 1000))
 
     @Slot(int, str)
@@ -514,3 +520,13 @@ def settings_to_options(settings: Settings) -> SubtitleOptions:
         allow_download=d["subtitle_download"], translate=d["subtitle_translate"], targets=tuple(d["subtitle_targets"]),
         allow_online=d["subtitle_online"], model_dir=d["subtitle_model_dir"], max_chars=d["subtitle_max_chars"],
     )  # fmt: skip
+
+
+def format_took(seconds: float) -> str:
+    """기록에 남길 걸린 시간: 42초, 3분 05초, 1시간 02분."""
+    s = max(0, int(round(seconds)))
+    if s < 60:
+        return f"{s}초"
+    if s < 3600:
+        return f"{s // 60}분 {s % 60:02d}초"
+    return f"{s // 3600}시간 {s % 3600 // 60:02d}분"
