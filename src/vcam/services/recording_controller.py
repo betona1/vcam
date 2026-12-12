@@ -69,6 +69,7 @@ IDLE_STOP_WARN_S = 10.0  # 종료 이만큼 전부터 남은 시간을 보여 �
 AUTO_STOP_NOTE = "화면과 소리에 변화가 없어 자동으로 녹화를 마쳤습니다. 끝부분의 멈춘 구간은 편집기에서 잘라낼 수 있습니다."
 
 MIN_START_FREE_BYTES = 1024**3
+COUNTDOWN_CLEAR_MS = 250  # 카운트다운 원을 숨기고 화면에서 지워질 때까지 기다리는 시간
 MISSING_AUDIO_NOTE_S = 5.0  # 장치가 끊겨 무음으로 채운 구간이 이보다 길면 결과에 알린다
 
 
@@ -142,6 +143,7 @@ class RecordingController(QObject):
         self._paths: SessionPaths | None = None
         self._prepared: dict | None = None
         self._countdown_left = 0
+        self._countdown_cleared = True
         self._stem = ""
         self.custom_name = ""  # 비어 있으면 파일명 템플릿을 쓴다
 
@@ -293,6 +295,7 @@ class RecordingController(QObject):
         self.apply_audio_settings()  # 사용할 수 없던 소리 장치는 지금 한 번 더 바로 열어 본다
         self._fire(Command.START)
         self._countdown_left = max(0, int(self.settings.countdown_s))
+        self._countdown_cleared = self._countdown_left <= 0  # 카운트다운 원이 화면에서 사라졌는가
         self._prepare_gen += 1
         threading.Thread(target=self._prepare, args=(self._prepare_gen,), name="vcam-prepare", daemon=True).start()
         if self._countdown_left > 0:
@@ -374,7 +377,7 @@ class RecordingController(QObject):
             self.error_raised.emit(result)
             return
         self._prepared = result
-        if self._countdown_left <= 0:
+        if self._countdown_cleared:
             self._begin_recording()
 
     @Slot()
@@ -384,7 +387,14 @@ class RecordingController(QObject):
             self.countdown_tick.emit(self._countdown_left)
             return
         self._countdown_timer.stop()
-        self.countdown_tick.emit(0)
+        self.countdown_tick.emit(0)  # 화면의 카운트다운 원을 숨긴다
+        # 숨긴 원이 실제 화면에서 지워지기 전에 캡처를 시작하면 영상 첫 장면에 원이 찍힌다. 잠깐 기다린다.
+        QTimer.singleShot(COUNTDOWN_CLEAR_MS, lambda gen=self._prepare_gen: self._on_countdown_cleared(gen))
+
+    def _on_countdown_cleared(self, gen: int) -> None:
+        if gen != self._prepare_gen or self.state is not RecordingState.COUNTDOWN:
+            return
+        self._countdown_cleared = True
         if self._prepared is not None:
             self._begin_recording()
         # 준비가 늦으면 _on_prepared에서 시작한다.

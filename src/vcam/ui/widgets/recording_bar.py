@@ -270,9 +270,10 @@ class CountdownOverlay(QWidget):
         super().__init__(None)
         self.p = palette_tokens
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        # 반투명 창은 캡처 제외(SetWindowDisplayAffinity)가 안 먹어 영상에 찍힌다. 불투명 + 원형 마스크로 만든다.
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.resize(180, 180)
+        self.setMask(QRegion(self.rect().adjusted(5, 5, -5, -5), QRegion.RegionType.Ellipse))
         self._value = 3
 
     def show_value(self, value: int, area: QRect) -> None:
@@ -286,9 +287,8 @@ class CountdownOverlay(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bg = QColor(self.p.surface)
-        bg.setAlpha(230)
-        painter.setBrush(bg)
+        painter.fillRect(self.rect(), QColor(self.p.surface))
+        painter.setBrush(QColor(self.p.surface))
         painter.setPen(QPen(QColor(self.p.accent), 3))
         painter.drawEllipse(QRectF(self.rect()).adjusted(6, 6, -6, -6))
         f = QFont(self.font())

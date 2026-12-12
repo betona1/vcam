@@ -8,7 +8,7 @@ from vcam.audio import worker as worker_mod
 from vcam.audio.base import AudioError, FakeAudioSource
 from vcam.capture.region import list_monitors
 from vcam.domain.models import CaptureSource, RecordingProfile, Rect
-from vcam.domain.states import RecordingState
+from vcam.domain.states import Command, RecordingState
 from vcam.services.audio_service import AudioService
 from vcam.services.profile_service import Settings
 from vcam.services.recording_controller import RecordingController
@@ -72,6 +72,23 @@ def test_countdown_can_be_cancelled(qtbot, controller):
     assert controller.state is RecordingState.READY
     qtbot.wait(1500)
     assert controller.state is RecordingState.READY
+
+
+def test_capture_waits_until_countdown_circle_is_gone(qtbot, controller):
+    """2026-12-12: 녹화 시작 직전 화면의 카운트다운 원이 영상 첫 장면에 찍혔다."""
+    controller._prepared = object()  # 준비는 끝난 것으로 둔다(시작 시점만 본다)
+    controller._fire(Command.START)
+    controller._countdown_left = 1
+    controller._countdown_cleared = False
+    begun = []
+    controller._begin_recording = lambda: begun.append(True)
+    with qtbot.waitSignal(controller.countdown_tick) as tick:
+        controller._on_countdown()
+    assert tick.args == [0]
+    assert begun == [], "원을 숨기라고 한 바로 그 순간에 캡처를 시작하면 안 된다"
+    qtbot.waitUntil(lambda: begun == [True], timeout=2000)
+    controller._prepared = None
+    controller._fire(Command.CANCEL)
 
 
 def test_invalid_command_is_ignored_not_crashing(controller):
